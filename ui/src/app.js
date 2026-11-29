@@ -607,7 +607,7 @@ async function copyNoteMarkdown(note) {
 async function sendToConversation(note) {
   if (!state.canSendMessage) return;
   await flushPendingSave();
-  const msg = `我们接着推进这条灵感随笔（${note.id}）：\n\n标题：${note.title}\n${note.body || '（暂无补充正文）'}`;
+  const msg = `我们接着推进这条哈基随笔（${note.id}）：\n\n标题：${note.title}\n${note.body || '（暂无补充正文）'}`;
   try {
     await app.sendMessage({
       role: 'user',
@@ -625,7 +625,7 @@ function mountShell() {
     <div class="shell">
       <header class="topbar">
         <div class="brand">
-          <span class="brand-title">灵感随笔</span>
+          <span class="brand-title">哈基随笔</span>
           <span class="brand-sub" id="brand-sub">加载中...</span>
         </div>
         <div class="top-actions">
@@ -1059,8 +1059,8 @@ function renderEditor() {
   if (!note) {
     el.innerHTML = `
       <div class="empty-state">
-        <div class="empty-title">还没有灵感随笔</div>
-        <div>点击右上角「+ 新建随笔」，或者在对话中说一句“帮我总结记进灵感随笔”，暂时做不了的想法就不会丢啦。</div>
+        <div class="empty-title">还没有哈基随笔</div>
+        <div>点击右上角「+ 新建随笔」，或者在对话中说一句“帮我总结记进哈基随笔”，暂时做不了的想法就不会丢啦。</div>
       </div>
     `;
     return;

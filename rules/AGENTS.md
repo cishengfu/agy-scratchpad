@@ -1,7 +1,7 @@
-# 灵感随笔 · AGY Scratchpad 使用约定
+# 哈基随笔 · AGY Scratchpad 使用约定
 
 - **定位边界**：`agy-scratchpad` 是跨工作区的「临时灵感与延后待办暂存本」，与正式长期记忆 `agy-memory` 保持解耦。
-- **应召写入与润色**：当用户在对话中表示「先记进灵感随笔 / 帮我总结润色放随笔本 / 暂时没法做怕忘了先存起来」时，主动提炼简洁标题、整理清晰的 Markdown 背景与要点后调用 `scratchpad_add`（若补充到已有随笔则用 `scratchpad_update` 的 `appendBody`）。
+- **应召写入与润色**：当用户在对话中表示「先记进哈基随笔 / 灵感随笔 / 帮我总结润色放随笔本 / 暂时没法做怕忘了先存起来」时，主动提炼简洁标题、整理清晰的 Markdown 背景与要点后调用 `scratchpad_add`（若补充到已有随笔则用 `scratchpad_update` 的 `appendBody`）。
 - **克制零打扰**：平时不主动向随笔本刷屏写入，也不将随笔内容自动替代正式长期记忆；仅当用户询问之前攒了哪些灵感或延后事项时调用 `scratchpad_list` 查询。
 - **影子置顶隐私与省 Token 边界**：「影子置顶」是用户个人的常驻折叠小抄，不计入待办进度且 `scratchpad_list` 默认跳过；除非用户明确要求查找、读取或修改影子置顶小抄，否则不要传 `includeShadow: true`。
 - **与哈基秘书（`agy-memory`）条件性联动**：

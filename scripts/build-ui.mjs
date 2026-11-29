@@ -44,7 +44,7 @@ async function main() {
 
   fs.mkdirSync(path.dirname(OUT_FILE), { recursive: true });
   fs.writeFileSync(OUT_FILE, html, 'utf8');
-  console.log(`已打包灵感随笔单文件面板: ${OUT_FILE} (${(byteLen / 1024).toFixed(1)} KB)`);
+  console.log(`已打包哈基随笔单文件面板: ${OUT_FILE} (${(byteLen / 1024).toFixed(1)} KB)`);
 }
 
 main().catch((err) => {

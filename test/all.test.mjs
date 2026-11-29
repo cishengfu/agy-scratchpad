@@ -329,8 +329,8 @@ test('mcp-server: JSON-RPC 端到端协议、侧边栏入口、UI 资源与工�
     assert.ok(openTool);
     assert.equal(openTool._meta.ui.resourceUri, 'ui://agy-scratchpad/app.html');
     assert.deepEqual(openTool._meta['com.google.antigravity/ui'].entrypoints, [
-      { type: 'aux_pane', title: '灵感随笔 · 暂存本' },
-      { type: 'global', title: '灵感随笔' },
+      { type: 'aux_pane', title: '哈基随笔 · 暂存本' },
+      { type: 'global', title: '哈基随笔' },
     ]);
 
     for (const uiToolName of ['scratchpad_ui_list', 'scratchpad_ui_save', 'scratchpad_ui_delete']) {
@@ -352,7 +352,7 @@ test('mcp-server: JSON-RPC 端到端协议、侧边栏入口、UI 资源与工�
         tags: ['测试'],
       },
     });
-    assert.match(addRes.result.content[0].text, /已记入灵感随笔/);
+    assert.match(addRes.result.content[0].text, /已记入哈基随笔/);
 
     const openRes = await rpc('tools/call', { name: 'scratchpad_open', arguments: {} });
     assert.equal(openRes.result.structuredContent.counts.all, 1);

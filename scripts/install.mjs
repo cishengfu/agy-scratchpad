@@ -54,7 +54,7 @@ function copyDirRecursive(srcDir, dstDir) {
 }
 
 /**
- * 将灵感随笔安装到指定 Antigravity 插件目录，并幂等初始化独立随笔数据目录。
+ * 将哈基随笔安装到指定 Antigravity 插件目录，并幂等初始化独立随笔数据目录。
  * @param {{ targetDir?: string, dataDir?: string }} [opts]
  */
 export function installPlugin(opts = {}) {
@@ -110,7 +110,7 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   const { targetDir, dataDir } = parseArgs(process.argv.slice(2));
   const res = installPlugin({ targetDir, dataDir });
-  console.log(`已安装 agy-scratchpad（灵感随笔）到: ${res.targetDir}`);
+  console.log(`已安装 agy-scratchpad（哈基随笔）到: ${res.targetDir}`);
   console.log(`随笔本数据目录已就绪（未覆盖已有随笔）: ${res.dataDir}`);
-  console.log('可在 Antigravity 左侧栏「插件 -> 灵感随笔」直接打开面板。');
+  console.log('可在 Antigravity 左侧栏「插件 -> 哈基随笔」直接打开面板。');
 }

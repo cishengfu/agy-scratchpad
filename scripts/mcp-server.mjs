@@ -48,7 +48,7 @@ function readAppHtml() {
   const overridePath = process.env.AGY_SCRATCHPAD_APP_HTML?.trim();
   const targetPath = overridePath ? path.resolve(overridePath) : DEFAULT_APP_HTML_PATH;
   if (!fs.existsSync(targetPath)) {
-    throw new Error(`未找到灵感随笔面板 HTML：${targetPath}（请先运行 npm run build:ui）`);
+    throw new Error(`未找到哈基随笔面板 HTML：${targetPath}（请先运行 npm run build:ui）`);
   }
   return fs.readFileSync(targetPath, 'utf8');
 }
@@ -61,9 +61,9 @@ const SERVER_INFO = {
 const TOOLS = [
   {
     name: 'scratchpad_open',
-    title: '灵感随笔',
+    title: '哈基随笔',
     description:
-      '打开灵感随笔可视化侧边栏/分屏面板，浏览、搜索、手写或管理跨工作区的临时灵感与延后讨论条目。所有参数均可选。',
+      '打开哈基随笔可视化侧边栏/分屏面板，浏览、搜索、手写或管理跨工作区的临时灵感与延后讨论条目。所有参数均可选。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -88,8 +88,8 @@ const TOOLS = [
       },
       'com.google.antigravity/ui': {
         entrypoints: [
-          { type: 'aux_pane', title: '灵感随笔 · 暂存本' },
-          { type: 'global', title: '灵感随笔' },
+          { type: 'aux_pane', title: '哈基随笔 · 暂存本' },
+          { type: 'global', title: '哈基随笔' },
         ],
       },
     },
@@ -97,7 +97,7 @@ const TOOLS = [
   {
     name: 'scratchpad_add',
     description:
-      '将当前会话中讨论到的、暂时无法立刻开工但怕忘记的灵感或待办事项，总结润色后记入「灵感随笔」。',
+      '将当前会话中讨论到的、暂时无法立刻开工但怕忘记的灵感或待办事项，总结润色后记入「哈基随笔」。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -147,7 +147,7 @@ const TOOLS = [
   {
     name: 'scratchpad_list',
     description:
-      '查询「灵感随笔」中暂存的灵感与延后待办列表（默认跳过影子置顶个人小抄以节省上下文 token）；若传入 id 则返回该条目的完整 Markdown 全文。',
+      '查询「哈基随笔」中暂存的灵感与延后待办列表（默认跳过影子置顶个人小抄以节省上下文 token）；若传入 id 则返回该条目的完整 Markdown 全文。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -186,7 +186,7 @@ const TOOLS = [
   {
     name: 'scratchpad_update',
     description:
-      '更新已有「灵感随笔」的标题、正文、状态或标签，支持用 appendBody 在末尾追加新讨论，或设 delete=true 删除条目。',
+      '更新已有「哈基随笔」的标题、正文、状态或标签，支持用 appendBody 在末尾追加新讨论，或设 delete=true 删除条目。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -227,7 +227,7 @@ const TOOLS = [
   },
   {
     name: 'scratchpad_ui_list',
-    description: '（仅面板调用）获取灵感随笔完整列表与状态计数。',
+    description: '（仅面板调用）获取哈基随笔完整列表与状态计数。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -364,7 +364,7 @@ function handleToolCall(name, args = {}) {
     const shadowPart = snap.counts.shadow > 0 ? `｜影子 ${snap.counts.shadow} 条` : '';
     const prunedPart = pruned.length > 0 ? `｜已同步清理 ${pruned.length} 条已遗忘关联随笔` : '';
     return appResult(
-      `已打开灵感随笔面板（共 ${snap.counts.all} 条｜待启动 ${snap.counts.pending} 条｜讨论中 ${snap.counts.discussing} 条${shadowPart}${prunedPart}）`,
+      `已打开哈基随笔面板（共 ${snap.counts.all} 条｜待启动 ${snap.counts.pending} 条｜讨论中 ${snap.counts.discussing} 条${shadowPart}${prunedPart}）`,
       structured
     );
   }
@@ -390,7 +390,7 @@ function handleToolCall(name, args = {}) {
     const linkStr = note.linkedMemoryId ? `｜关联记忆：${note.linkedMemoryId}` : '';
     const statusDesc = note.shadowPinned ? '影子置顶 · 不计待办' : `状态：${STATUS_LABELS[note.status] || note.status}`;
     return textResult(
-      `已记入灵感随笔 ${note.id}：【${note.title}】（${statusDesc}${wsStr}${tagStr}${linkStr}）`
+      `已记入哈基随笔 ${note.id}：【${note.title}】（${statusDesc}${wsStr}${tagStr}${linkStr}）`
     );
   }
 
@@ -430,7 +430,7 @@ function handleToolCall(name, args = {}) {
       limit,
     });
     const shadowNote = includeShadow && res.counts.shadow > 0 ? `（含影子置顶 ${res.counts.shadow} 条）` : '';
-    const header = `灵感随笔共 ${res.counts.all} 条（待启动 ${res.counts.pending} / 讨论中 ${res.counts.discussing} / 已转化 ${res.counts.done} / 已归档 ${res.counts.archived}）${shadowNote}，本次匹配 ${res.notes.length} 条：`;
+    const header = `哈基随笔共 ${res.counts.all} 条（待启动 ${res.counts.pending} / 讨论中 ${res.counts.discussing} / 已转化 ${res.counts.done} / 已归档 ${res.counts.archived}）${shadowNote}，本次匹配 ${res.notes.length} 条：`;
     if (res.notes.length === 0) {
       return textResult(`${header}\n（暂无匹配随笔）${prunedNotice}`);
     }
@@ -453,7 +453,7 @@ function handleToolCall(name, args = {}) {
     if (args.delete === true) {
       const removed = deleteNote(dataDir, id);
       return removed
-        ? textResult(`已删除灵感随笔：${id}`)
+        ? textResult(`已删除哈基随笔：${id}`)
         : textResult(`未找到要删除的随笔：${id}`, true);
     }
     const updated = updateNote(dataDir, id, {
@@ -470,7 +470,7 @@ function handleToolCall(name, args = {}) {
     const statusDesc = updated.shadowPinned ? '影子置顶 · 不计待办' : `状态：${STATUS_LABELS[updated.status] || updated.status}`;
     const linkStr = updated.linkedMemoryId ? `｜关联记忆：${updated.linkedMemoryId}` : '';
     return textResult(
-      `已更新灵感随笔 ${updated.id}：【${updated.title}】（${statusDesc}${linkStr}）`
+      `已更新哈基随笔 ${updated.id}：【${updated.title}】（${statusDesc}${linkStr}）`
     );
   }
 
@@ -572,7 +572,7 @@ function handleMessage(msg) {
         resources: [
           {
             uri: APP_URI,
-            name: '灵感随笔',
+            name: '哈基随笔',
             description: 'Antigravity 轻量侧边栏灵感与延后待办暂存本',
             mimeType: APP_MIME,
             _meta: {
