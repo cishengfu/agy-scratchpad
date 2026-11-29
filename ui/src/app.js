@@ -625,8 +625,14 @@ function mountShell() {
     <div class="shell">
       <header class="topbar">
         <div class="brand">
-          <span class="brand-title">哈基随笔</span>
-          <span class="brand-sub" id="brand-sub">加载中...</span>
+          <div class="brand-title-row">
+            <h1 class="brand-title">哈基随笔 · AGY Scratchpad</h1>
+          </div>
+          <div class="brand-sub-row">
+            <span class="brand-sub">零 Hook 跨工作区灵感暂存与延后待办</span>
+            <span class="brand-meta-sep" aria-hidden="true">·</span>
+            <span class="brand-meta" id="brand-sub">加载中...</span>
+          </div>
         </div>
         <div class="top-actions">
           <button type="button" class="btn" id="btn-refresh">刷新</button>
