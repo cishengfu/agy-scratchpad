@@ -1,21 +1,26 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
-import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
   VALID_STATUSES,
+  NoteError,
   createNote,
   deleteNote,
   discoverAntigravityProjects,
   ensureStore,
   getDataDir,
   getNote,
+  getNotesRevision,
   listNotes,
   mergeWorkspaces,
+  normalizeLinkedMemoryId,
+  readUtf8File,
   updateNote,
+  withNotesLock,
 } from '../lib/store.mjs';
-import { syncForgottenLinkedNotes } from '../lib/memory-link.mjs';
+import { readMemoryForgetStateMap, syncForgottenLinkedNotes } from '../lib/memory-link.mjs';
 
 const APP_URI = 'ui://agy-scratchpad/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
@@ -47,10 +52,11 @@ const PKG_VERSION = (() => {
 function readAppHtml() {
   const overridePath = process.env.AGY_SCRATCHPAD_APP_HTML?.trim();
   const targetPath = overridePath ? path.resolve(overridePath) : DEFAULT_APP_HTML_PATH;
-  if (!fs.existsSync(targetPath)) {
-    throw new Error(`未找到哈基随笔面板 HTML：${targetPath}（请先运行 npm run build:ui）`);
+  const stat = fs.statSync(targetPath, { throwIfNoEntry: false });
+  if (path.extname(targetPath).toLowerCase() !== '.html' || !stat?.isFile()) {
+    throw new NoteError('请检查已构建的随笔面板 HTML。');
   }
-  return fs.readFileSync(targetPath, 'utf8');
+  return readUtf8File(targetPath);
 }
 
 const SERVER_INFO = {
@@ -234,6 +240,7 @@ const TOOLS = [
         status: { type: 'string' },
         query: { type: 'string' },
         workspace: { type: 'string' },
+        ifNoneMatch: { type: 'string', description: '可选上次快照指纹，未变化时直接返回 unchanged。' },
       },
     },
     _meta: {
@@ -284,21 +291,10 @@ const TOOLS = [
   },
 ];
 
-/**
- * 向 stdout 写出一行 JSON-RPC 响应。
- * @param {string|number} id
- * @param {unknown} result
- */
 function sendResult(id, result) {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
 }
 
-/**
- * 向 stdout 写出一行 JSON-RPC 错误。
- * @param {string|number} id
- * @param {number} code
- * @param {string} message
- */
 function sendError(id, code, message) {
   process.stdout.write(
     JSON.stringify({
@@ -309,11 +305,6 @@ function sendError(id, code, message) {
   );
 }
 
-/**
- * 构造纯文本工具返回。
- * @param {string} text
- * @param {boolean} [isError]
- */
 function textResult(text, isError = false) {
   return {
     content: [{ type: 'text', text }],
@@ -321,11 +312,6 @@ function textResult(text, isError = false) {
   };
 }
 
-/**
- * 构造 MCP App 结构化返回。
- * @param {string} text
- * @param {object} structuredContent
- */
 function appResult(text, structuredContent) {
   return {
     content: [{ type: 'text', text }],
@@ -333,22 +319,73 @@ function appResult(text, structuredContent) {
   };
 }
 
-/**
- * 处理单次工具调用。
- * @param {string} name
- * @param {object} args
- */
-function handleToolCall(name, args = {}) {
+function validateCall(name, args) {
+  const tool = TOOLS.find((entry) => entry.name === name);
+  if (!tool) throw new NoteError('未知工具。');
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new NoteError('工具参数必须是对象。');
+  for (const field of tool.inputSchema.required ?? []) {
+    if (!Object.hasOwn(args, field)) throw new NoteError(`缺少参数 ${field}。`);
+  }
+  for (const [field, schema] of Object.entries(tool.inputSchema.properties)) {
+    if (!Object.hasOwn(args, field)) continue;
+    const v = args[field];
+    const valid =
+      schema.type === 'array'
+        ? Array.isArray(v) && v.every((x) => typeof x === 'string')
+        : schema.type === 'integer'
+          ? Number.isSafeInteger(v)
+          : typeof v === schema.type;
+    if (!valid || (schema.enum && !schema.enum.includes(v))) throw new NoteError(`参数 ${field} 无效。`);
+  }
+  if (typeof args.linkedMemoryId === 'string' && args.linkedMemoryId.trim() && !normalizeLinkedMemoryId(args.linkedMemoryId)) {
+    throw new NoteError('关联记忆 ID 无效。');
+  }
+  if (
+    name === 'scratchpad_ui_save' &&
+    ((Object.hasOwn(args, 'id') && !args.id.trim()) ||
+      (args.status !== undefined && !VALID_STATUSES.includes(args.status)) ||
+      (args.source !== undefined && !['ai', 'user'].includes(args.source)))
+  ) {
+    throw new NoteError('随笔标识、状态或来源无效。');
+  }
+}
+
+function viewRevision(dataDir, args, projects) {
+  return createHash('sha256')
+    .update(JSON.stringify([getNotesRevision(dataDir), args.status || '', args.query || '', args.workspace || '', projects]))
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function handleToolCall(name, args) {
+  validateCall(name, args);
   const dataDir = getDataDir();
   ensureStore(dataDir);
+  return withNotesLock(dataDir, () => dispatchTool(dataDir, name, args));
+}
+
+function dispatchTool(dataDir, name, args) {
+  if (
+    ['scratchpad_add', 'scratchpad_ui_save', 'scratchpad_update'].includes(name) &&
+    !(name === 'scratchpad_update' && args.delete === true)
+  ) {
+    const link =
+      args.linkedMemoryId === undefined && args.id
+        ? getNote(dataDir, args.id)?.linkedMemoryId
+        : normalizeLinkedMemoryId(args.linkedMemoryId);
+    if (link && readMemoryForgetStateMap().get(link)?.forgotten === true) {
+      throw new NoteError('关联记忆已遗忘。请解除关联或将草稿另存为新随笔。');
+    }
+  }
 
   if (name === 'scratchpad_open') {
     const { pruned } = syncForgottenLinkedNotes(dataDir);
-    // 面板端自行按 initialStatus/initialQuery 过滤，确保跨 Tab 常驻的影子折叠条始终有全量数据
-    const snap = listNotes(dataDir, {
-      includeShadow: true,
-    });
-    snap.workspaces = mergeWorkspaces(snap.workspaces, discoverAntigravityProjects());
+    const projects = discoverAntigravityProjects();
+    const revision = viewRevision(dataDir, {}, projects);
+    const snap = listNotes(dataDir, { includeShadow: true });
+    snap.workspaces = mergeWorkspaces(snap.workspaces, projects);
+    snap.revision = revision;
+
     const initialQuery = typeof args.query === 'string' ? args.query.trim() : '';
     const initialNoteId = typeof args.noteId === 'string' ? args.noteId.trim() : '';
     let initialStatus = 'pending';
@@ -360,21 +397,23 @@ function handleToolCall(name, args = {}) {
         initialStatus = targetNote.status;
       }
     }
+
     const snapBytes = Buffer.byteLength(JSON.stringify(snap), 'utf8');
     const structured = {
       initialStatus,
       initialQuery,
       initialNoteId,
       counts: snap.counts,
-      ...(pruned.length > 0 ? { prunedLinked: pruned } : {}),
-      ...(snapBytes <= 200 * 1024 ? { initialSnapshot: snap } : {}),
     };
     const shadowPart = snap.counts.shadow > 0 ? `｜影子 ${snap.counts.shadow} 条` : '';
     const prunedPart = pruned.length > 0 ? `｜已同步清理 ${pruned.length} 条已遗忘关联随笔` : '';
-    return appResult(
+    const result = appResult(
       `已打开哈基随笔面板（共 ${snap.counts.all} 条｜待启动 ${snap.counts.pending} 条｜讨论中 ${snap.counts.discussing} 条${shadowPart}${prunedPart}）`,
       structured
     );
+    // 影子标题与正文仅通过宿主 _meta 传给面板前端，避免暴露进模型上下文
+    if (snapBytes <= 200 * 1024) result._meta = { 'agy-scratchpad/initialSnapshot': snap };
+    return result;
   }
 
   if (name === 'scratchpad_add') {
@@ -393,25 +432,23 @@ function handleToolCall(name, args = {}) {
       linkedMemoryId: args.linkedMemoryId || '',
       source: args.source || 'ai',
     });
+    if (note.shadowPinned) return textResult(`已记入哈基随笔 ${note.id}（影子置顶 · 不计待办）。`);
     const tagStr = note.tags.length ? `｜标签：${note.tags.join(', ')}` : '';
     const wsStr = note.workspace ? `｜项目：${note.workspace}` : '';
     const linkStr = note.linkedMemoryId ? `｜关联记忆：${note.linkedMemoryId}` : '';
-    const statusDesc = note.shadowPinned ? '影子置顶 · 不计待办' : `状态：${STATUS_LABELS[note.status] || note.status}`;
-    return textResult(
-      `已记入哈基随笔 ${note.id}：【${note.title}】（${statusDesc}${wsStr}${tagStr}${linkStr}）`
-    );
+    const statusDesc = `状态：${STATUS_LABELS[note.status] || note.status}`;
+    return textResult(`已记入哈基随笔 ${note.id}：【${note.title}】（${statusDesc}${wsStr}${tagStr}${linkStr}）`);
   }
 
   if (name === 'scratchpad_list') {
     const { pruned } = syncForgottenLinkedNotes(dataDir);
-    const prunedNotice = pruned.length > 0
-      ? `\n（已自动同步删除 ${pruned.length} 条哈基秘书已遗忘的关联随笔：${pruned.map((p) => p.title).join('、')}）`
-      : '';
+    const prunedNotice =
+      pruned.length > 0 ? `\n（已自动同步删除 ${pruned.length} 条哈基秘书已遗忘的关联随笔。）` : '';
 
     if (typeof args.id === 'string' && args.id.trim()) {
       const note = getNote(dataDir, args.id.trim());
       if (!note) {
-        return textResult(`未找到随笔：${args.id}${prunedNotice}`, true);
+        return textResult(`未找到随笔。${prunedNotice}`, true);
       }
       const statusText = note.shadowPinned
         ? '影子置顶（不计待办）'
@@ -460,9 +497,7 @@ function handleToolCall(name, args = {}) {
     }
     if (args.delete === true) {
       const removed = deleteNote(dataDir, id);
-      return removed
-        ? textResult(`已删除哈基随笔：${id}`)
-        : textResult(`未找到要删除的随笔：${id}`, true);
+      return removed ? textResult(`已删除哈基随笔：${id}`) : textResult(`未找到要删除的随笔：${id}`, true);
     }
     const updated = updateNote(dataDir, id, {
       ...(args.title !== undefined ? { title: args.title } : {}),
@@ -475,22 +510,29 @@ function handleToolCall(name, args = {}) {
       ...(args.shadowPinned !== undefined ? { shadowPinned: args.shadowPinned } : {}),
       ...(args.linkedMemoryId !== undefined ? { linkedMemoryId: args.linkedMemoryId } : {}),
     });
-    const statusDesc = updated.shadowPinned ? '影子置顶 · 不计待办' : `状态：${STATUS_LABELS[updated.status] || updated.status}`;
+    if (updated.shadowPinned) return textResult(`已更新哈基随笔 ${updated.id}（影子置顶 · 不计待办）。`);
+    const statusDesc = `状态：${STATUS_LABELS[updated.status] || updated.status}`;
     const linkStr = updated.linkedMemoryId ? `｜关联记忆：${updated.linkedMemoryId}` : '';
-    return textResult(
-      `已更新哈基随笔 ${updated.id}：【${updated.title}】（${statusDesc}${linkStr}）`
-    );
+    return textResult(`已更新哈基随笔 ${updated.id}：【${updated.title}】（${statusDesc}${linkStr}）`);
   }
 
   if (name === 'scratchpad_ui_list') {
     const { pruned } = syncForgottenLinkedNotes(dataDir);
+    const projects = discoverAntigravityProjects();
+    const revision = viewRevision(dataDir, args, projects);
+    const ifNoneMatch = typeof args.ifNoneMatch === 'string' ? args.ifNoneMatch.trim() : '';
+    if (pruned.length === 0 && ifNoneMatch && ifNoneMatch === revision) {
+      const unchanged = { unchanged: true, revision };
+      return appResult(JSON.stringify(unchanged), unchanged);
+    }
     const snap = listNotes(dataDir, {
       status: args.status,
       query: args.query,
       workspace: args.workspace,
       includeShadow: true,
     });
-    snap.workspaces = mergeWorkspaces(snap.workspaces, discoverAntigravityProjects());
+    snap.workspaces = mergeWorkspaces(snap.workspaces, projects);
+    snap.revision = revision;
     if (pruned.length > 0) {
       snap.prunedLinked = pruned;
     }
@@ -523,8 +565,9 @@ function handleToolCall(name, args = {}) {
           source: args.source || 'user',
         });
     const meta = listNotes(dataDir, { includeShadow: true });
-    const workspaces = mergeWorkspaces(meta.workspaces, discoverAntigravityProjects());
-    const payload = { note, counts: meta.counts, workspaces };
+    const projects = discoverAntigravityProjects();
+    const workspaces = mergeWorkspaces(meta.workspaces, projects);
+    const payload = { note, counts: meta.counts, workspaces, revision: viewRevision(dataDir, {}, projects) };
     return appResult(JSON.stringify(payload), payload);
   }
 
@@ -532,23 +575,19 @@ function handleToolCall(name, args = {}) {
     const id = typeof args.id === 'string' ? args.id.trim() : '';
     const deleted = id ? deleteNote(dataDir, id) : false;
     const meta = listNotes(dataDir, { includeShadow: true });
-    const workspaces = mergeWorkspaces(meta.workspaces, discoverAntigravityProjects());
-    const payload = { deleted, id, counts: meta.counts, workspaces };
+    const projects = discoverAntigravityProjects();
+    const workspaces = mergeWorkspaces(meta.workspaces, projects);
+    const payload = { deleted, id, counts: meta.counts, workspaces, revision: viewRevision(dataDir, {}, projects) };
     return appResult(JSON.stringify(payload), payload);
   }
 
   return textResult(`未知工具：${name}`, true);
 }
 
-/**
- * 处理单条 JSON-RPC 请求或通知。
- * @param {object} msg
- */
 function handleMessage(msg) {
   if (!msg || typeof msg !== 'object') return;
   const { id, method, params } = msg;
 
-  // JSON-RPC notification 不回包
   if (id === undefined || id === null) {
     return;
   }
@@ -571,7 +610,10 @@ function handleMessage(msg) {
     }
 
     if (method === 'tools/call') {
-      const result = handleToolCall(params?.name, params?.arguments || {});
+      const result = handleToolCall(
+        params?.name,
+        params && Object.hasOwn(params, 'arguments') ? params.arguments : {}
+      );
       return sendResult(id, result);
     }
 
@@ -596,7 +638,7 @@ function handleMessage(msg) {
     if (method === 'resources/read') {
       const uri = params?.uri;
       if (uri !== APP_URI) {
-        return sendError(id, -32602, `未知资源 URI：${uri || ''}`);
+        return sendError(id, -32602, '未知资源 URI。');
       }
       return sendResult(id, {
         contents: [
@@ -614,26 +656,56 @@ function handleMessage(msg) {
       });
     }
 
-    return sendError(id, -32601, `Method not found: ${method}`);
+    return sendError(id, -32601, '未知方法。');
   } catch (err) {
     if (method === 'tools/call') {
-      return sendResult(id, textResult(`执行失败：${err?.message || err}`, true));
+      return sendResult(
+        id,
+        textResult(err instanceof NoteError ? err.message : '操作失败，请检查数据目录并重试。', true)
+      );
     }
-    return sendError(id, -32603, err?.message || String(err));
+    return sendError(id, -32603, method === 'resources/read' ? '面板读取失败，请确认已构建 UI。' : '请求处理失败。');
   }
 }
 
-const rl = readline.createInterface({
-  input: process.stdin,
-  crlfDelay: Infinity,
-});
-
-rl.on('line', (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
+function dispatchLine(line) {
+  if (!line.trim()) return;
   try {
-    handleMessage(JSON.parse(trimmed));
-  } catch (err) {
-    process.stderr.write(`[agy-scratchpad:mcp] JSON 解析失败: ${err?.message || err}\n`);
+    handleMessage(JSON.parse(line));
+  } catch {
+    sendError(null, -32700, 'JSON 格式无效。');
+  }
+}
+
+const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+let fragments = [];
+let length = 0;
+let discard = false;
+process.stdin.on('data', (chunk) => {
+  let start = 0;
+  while (start < chunk.length) {
+    const lf = chunk.indexOf(10, start);
+    const end = lf < 0 ? chunk.length : lf;
+    if (!discard) {
+      length += end - start;
+      if (length > MAX_FRAME_BYTES) {
+        fragments = [];
+        discard = true;
+        sendError(null, -32600, '请求超过 16 MiB 限制。');
+      } else if (end > start) {
+        fragments.push(chunk.subarray(start, end));
+      }
+    }
+    if (lf < 0) break;
+    if (!discard) dispatchLine(Buffer.concat(fragments, length).toString('utf8'));
+    fragments = [];
+    length = 0;
+    discard = false;
+    start = lf + 1;
   }
 });
+process.stdin.on('end', () => {
+  if (!discard && length) dispatchLine(Buffer.concat(fragments, length).toString('utf8'));
+});
+process.stdin.on('error', () => process.exit(1));
+process.stdout.on('error', (err) => process.exit(err.code === 'EPIPE' ? 0 : 1));

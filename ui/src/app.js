@@ -32,7 +32,6 @@ const state = {
   previewMode: false,
   confirmDeleteId: '',
   loading: true,
-  saving: false,
   saveHint: '',
   error: '',
   canSendMessage: false,
@@ -40,12 +39,14 @@ const state = {
   wsDropdownOpen: false,
   wsDropdownShowAll: false,
   contextMenu: null,
-  saveSeqById: {},
   toast: '',
   toastTimer: null,
   saveTimer: null,
   fallbackTimer: null,
-  pendingDraft: null,
+  lastRevision: '',
+  autoSyncInFlight: false,
+  autoSyncTimer: null,
+  focusSyncTimer: null,
 };
 
 const app = new App({ name: 'agy-scratchpad', version: '0.2.0' }, {});
@@ -253,29 +254,68 @@ function renderMarkdownSafe(md) {
   return out.join('') || '<p style="color:var(--fg-3)">（暂无内容）</p>';
 }
 
-function applySnapshot(snap) {
-  if (!snap) return;
-  state.notes = Array.isArray(snap.notes) ? snap.notes : [];
-  state.counts = snap.counts || {
-    all: state.notes.filter((n) => !n.shadowPinned).length,
-    pending: 0,
-    discussing: 0,
-    done: 0,
-    archived: 0,
-    shadow: state.notes.filter((n) => n.shadowPinned).length,
-  };
-  state.workspaces = Array.isArray(snap.workspaces) ? snap.workspaces : [];
+const dirtyIds = new Set();
+const snapshotFields = (note) => ({
+  title: note.title,
+  body: note.body,
+  workspace: note.workspace,
+  tags: [...(note.tags || [])],
+  status: note.status,
+  pinned: Boolean(note.pinned),
+  shadowPinned: Boolean(note.shadowPinned),
+  linkedMemoryId: note.linkedMemoryId || '',
+  source: note.source || 'user',
+});
+
+let saveTask = null;
+let readEpoch = 0;
+let busyAction = false;
+
+function editorFocused() {
+  const active = document.activeElement;
+  return (
+    active &&
+    document.getElementById('editor-pane')?.contains(active) &&
+    ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)
+  );
+}
+
+function applySnapshot(snap, protectFocus = false) {
+  if (!Array.isArray(snap?.notes)) return;
+  const local = new Map(state.notes.map((n) => [n.id, n]));
+  const keep = new Set(dirtyIds);
+  if (protectFocus && editorFocused() && state.selectedId) keep.add(state.selectedId);
+  const incoming = new Map(snap.notes.map((n) => [n.id, n]));
+  let skippedCurrent = false;
+  for (const [id, note] of local) {
+    if (keep.has(id)) {
+      if (JSON.stringify(incoming.get(id)) !== JSON.stringify(note)) skippedCurrent = true;
+      incoming.set(id, note);
+    }
+  }
+  state.notes = [...incoming.values()];
+  sortNotesInPlace();
+  if (snap.counts) state.counts = snap.counts;
+  if (Array.isArray(snap.workspaces)) state.workspaces = snap.workspaces;
+  state.lastRevision = skippedCurrent ? '' : snap.revision || '';
   state.loading = false;
   state.error = '';
+  if (!getSelectedNote()) {
+    state.selectedId = getFilteredRegularNotes()[0]?.id || state.notes.find((n) => !n.shadowPinned)?.id || '';
+  }
+  if (getSelectedNote()?.shadowPinned) state.shadowExpanded = true;
+  if (keep.has(state.selectedId) && local.has(state.selectedId)) {
+    renderTopbarSub();
+    renderStatusTabs();
+    renderNoteList();
+  } else {
+    renderAll();
+  }
+}
 
-  const visibleRegular = getFilteredRegularNotes();
-  if (!state.selectedId || !state.notes.some((n) => n.id === state.selectedId)) {
-    state.selectedId = visibleRegular[0]?.id || state.notes[0]?.id || '';
-  }
-  const selected = getSelectedNote();
-  if (selected?.shadowPinned) {
-    state.shadowExpanded = true;
-  }
+function invalidateSnapshot() {
+  readEpoch++;
+  state.lastRevision = '';
 }
 
 function notifyPrunedLinked(prunedLinked) {
@@ -284,287 +324,244 @@ function notifyPrunedLinked(prunedLinked) {
   }
 }
 
+async function callUi(name, args) {
+  let res;
+  try {
+    res = await app.callServerTool({ name, arguments: args });
+  } catch (err) {
+    throw new Error(err?.message || '宿主连接失败，请重试。');
+  }
+  if (res?.isError) {
+    const serverMsg = res.content?.[0]?.text;
+    throw new Error(serverMsg || '操作未获确认，请重试。');
+  }
+  const payload = extractPayload(res);
+  if (!payload) throw new Error('未收到有效回复，请重试。');
+  return payload;
+}
+
 async function fetchList(showLoading = false, retryLeft = 1) {
+  const ticket = ++readEpoch;
   if (showLoading) {
-    state.loading = true;
     state.error = '';
+    if (!state.notes.length) state.loading = true;
     renderAll();
   }
   try {
-    const res = await app.callServerTool({
-      name: 'scratchpad_ui_list',
-      arguments: {},
-    });
-    const payload = extractPayload(res);
-    if (payload) {
-      applySnapshot(payload);
-      notifyPrunedLinked(payload.prunedLinked);
-    } else {
-      state.loading = false;
-    }
+    const payload = await callUi('scratchpad_ui_list', {});
+    if (ticket !== readEpoch) return;
+    applySnapshot(payload, true);
+    notifyPrunedLinked(payload.prunedLinked);
   } catch (err) {
+    if (ticket !== readEpoch) return;
     if (retryLeft > 0) {
       setTimeout(() => {
-        fetchList(false, retryLeft - 1);
+        if (ticket === readEpoch) fetchList(false, retryLeft - 1);
       }, 500);
       return;
     }
     state.loading = false;
-    state.error = err?.message || '读取随笔列表失败';
+    if (state.notes.length) {
+      showToast(err?.message || '刷新失败，可继续编辑当前随笔。');
+    } else {
+      state.error = err?.message || '读取随笔列表失败，请重试。';
+      renderAll();
+    }
   }
-  renderAll();
 }
 
-async function saveDraftNow(draft, opts = {}) {
-  if (!draft) return;
-  const { selectAfterSave = false } = opts;
-  const seq = (state.saveSeqById[draft.id] || 0) + 1;
-  state.saveSeqById[draft.id] = seq;
-  state.saving = true;
-  updateSaveHint('保存中...');
+async function syncIfChanged(reason = 'poll') {
+  if (state.loading || state.autoSyncInFlight || busyAction) return;
+  if (reason === 'poll' && document.visibilityState !== 'visible') return;
+  state.autoSyncInFlight = true;
+  const ticket = ++readEpoch;
   try {
-    const res = await app.callServerTool({
-      name: 'scratchpad_ui_save',
-      arguments: draft,
-    });
-    const payload = extractPayload(res);
-    if (payload?.note) {
-      const saved = payload.note;
-      const isLatest = state.saveSeqById[draft.id] === seq;
-      const idx = state.notes.findIndex((n) => n.id === saved.id);
-      if (idx >= 0) {
-        if (isLatest) {
-          // 原地更新，避免事件闭包或渲染持有旧引用脱节
-          Object.assign(state.notes[idx], saved);
-        } else {
-          state.notes[idx].updatedAt = saved.updatedAt;
-        }
+    const payload = await callUi('scratchpad_ui_list', state.lastRevision ? { ifNoneMatch: state.lastRevision } : {});
+    if (ticket !== readEpoch || payload.unchanged) return;
+    const previousIds = new Set(state.notes.map((n) => n.id));
+    const added = (payload.notes || []).filter((n) => !previousIds.has(n.id)).length;
+    applySnapshot(payload, true);
+    if (added && previousIds.size) showToast(`已同步 ${added} 条新随笔`);
+    notifyPrunedLinked(payload.prunedLinked);
+  } catch {
+    // 自动轮询失败不打扰用户当前输入
+  } finally {
+    state.autoSyncInFlight = false;
+  }
+}
+
+function clearSaveTimer() {
+  if (state.saveTimer !== null) clearTimeout(state.saveTimer);
+  state.saveTimer = null;
+}
+
+async function drainSaves() {
+  while (dirtyIds.size) {
+    const id = dirtyIds.values().next().value;
+    const note = state.notes.find((n) => n.id === id);
+    if (!note) {
+      dirtyIds.delete(id);
+      continue;
+    }
+    const sent = snapshotFields(note);
+    updateSaveHint('保存中...');
+    invalidateSnapshot();
+    try {
+      const payload = await callUi('scratchpad_ui_save', { id, ...sent });
+      if (payload.note?.id !== id) throw new Error('保存未获确认。');
+      const changedDuringFlight = JSON.stringify(snapshotFields(note)) !== JSON.stringify(sent);
+      if (!changedDuringFlight) {
+        Object.assign(note, payload.note);
+        dirtyIds.delete(id);
       } else {
-        state.notes.unshift(saved);
+        note.updatedAt = payload.note.updatedAt;
       }
-      sortNotesInPlace();
       if (payload.counts) state.counts = payload.counts;
       if (payload.workspaces) state.workspaces = payload.workspaces;
-      if (selectAfterSave) {
-        state.selectedId = saved.id;
-      }
-      if (isLatest) {
-        state.saving = false;
-        updateSaveHint(`已自动保存 ${formatShortTime(saved.updatedAt)}`);
-      }
+      invalidateSnapshot();
+      sortNotesInPlace();
       renderTopbarSub();
       renderStatusTabs();
       renderNoteList();
+      if (!changedDuringFlight) {
+        updateSaveHint(`已自动保存 ${formatShortTime(payload.note.updatedAt)}`);
+      }
+    } catch (err) {
+      invalidateSnapshot();
+      updateSaveHint('保存失败（草稿已保留）');
+      showToast(err?.message || '保存失败，草稿已保留。');
+      return false;
     }
-  } catch (err) {
-    state.saving = false;
-    updateSaveHint('保存失败');
-    showToast(err?.message || '保存失败');
   }
+  return true;
 }
 
-function scheduleSave(immediate = false) {
-  const note = getSelectedNote();
-  if (!note) return;
-  const titleEl = document.getElementById('note-title');
-  const wsEl = document.getElementById('note-workspace');
-  const tagsEl = document.getElementById('note-tags');
-  const bodyEl = document.getElementById('note-body');
-  const statusEl = document.getElementById('note-status');
+function flushPendingSave() {
+  clearSaveTimer();
+  if (!saveTask && !dirtyIds.size) return Promise.resolve(true);
+  if (!saveTask) {
+    saveTask = drainSaves().finally(() => {
+      saveTask = null;
+    });
+  }
+  return saveTask;
+}
 
-  const rawTitle = titleEl ? titleEl.value.trim() : note.title;
-  const draft = {
-    id: note.id,
-    title: rawTitle || '新随笔',
-    workspace: wsEl ? wsEl.value.trim() : note.workspace,
-    tags: tagsEl ? parseTagsInput(tagsEl.value) : note.tags,
-    body: bodyEl ? bodyEl.value : note.body,
-    status: statusEl ? statusEl.value : note.status,
-    pinned: Boolean(note.pinned),
-    shadowPinned: Boolean(note.shadowPinned),
-    linkedMemoryId: note.linkedMemoryId || '',
-    source: note.source,
-  };
-
-  // 本地先同步，避免切换/预览时数据滞后，同时实时刷新左侧卡片展示
-  Object.assign(note, draft);
-  state.pendingDraft = draft;
+function queueSave(note, immediate = false) {
+  dirtyIds.add(note.id);
   updateSaveHint('待保存...');
   renderNoteList();
-
-  if (state.saveTimer) {
-    clearTimeout(state.saveTimer);
-    state.saveTimer = null;
-  }
-
-  if (immediate) {
-    const toSave = state.pendingDraft;
-    state.pendingDraft = null;
-    return saveDraftNow(toSave);
-  }
-
-  state.saveTimer = setTimeout(() => {
-    state.saveTimer = null;
-    const toSave = state.pendingDraft;
-    state.pendingDraft = null;
-    if (toSave) saveDraftNow(toSave);
-  }, 400);
+  clearSaveTimer();
+  if (immediate) return flushPendingSave();
+  state.saveTimer = setTimeout(flushPendingSave, 400);
 }
 
-async function flushPendingSave() {
-  if (state.saveTimer) {
-    clearTimeout(state.saveTimer);
-    state.saveTimer = null;
-  }
-  if (state.pendingDraft) {
-    const toSave = state.pendingDraft;
-    state.pendingDraft = null;
-    await saveDraftNow(toSave);
-  }
+function scheduleSave(immediate = false, key) {
+  const note = getSelectedNote();
+  if (!note) return;
+  const el = document.getElementById('note-' + key);
+  if (!el) return;
+  const value =
+    key === 'tags'
+      ? parseTagsInput(el.value)
+      : key === 'title'
+        ? el.value.trim() || '新随笔'
+        : key === 'workspace'
+          ? el.value.trim()
+          : el.value;
+  note[key] = value;
+  return queueSave(note, immediate);
 }
 
-async function preparePinToggle(id) {
+async function changeFlags(id, action) {
   closeContextMenu();
-  if (state.pendingDraft && state.pendingDraft.id === id) {
-    if (state.saveTimer) {
-      clearTimeout(state.saveTimer);
-      state.saveTimer = null;
-    }
-    state.pendingDraft = null;
+  if (busyAction) return;
+  await flushPendingSave();
+  const note = state.notes.find((n) => n.id === id);
+  if (!note) return;
+  if (action === 'pin') {
+    note.pinned = !note.pinned;
+    if (note.pinned) note.shadowPinned = false;
+  } else if (action === 'shadow') {
+    note.shadowPinned = !note.shadowPinned;
+    if (note.shadowPinned) note.pinned = false;
   } else {
-    await flushPendingSave();
-  }
-  return state.notes.find((n) => n.id === id) || null;
-}
-
-function buildPinSaveDraft(target) {
-  return {
-    id: target.id,
-    title: target.title || '新随笔',
-    workspace: target.workspace || '',
-    tags: Array.isArray(target.tags) ? target.tags : [],
-    body: target.body || '',
-    status: target.status || 'pending',
-    pinned: Boolean(target.pinned),
-    shadowPinned: Boolean(target.shadowPinned),
-    linkedMemoryId: target.linkedMemoryId || '',
-    source: target.source || 'user',
-  };
-}
-
-async function unlinkMemoryFromNote(id) {
-  const target = await preparePinToggle(id);
-  if (!target || !target.linkedMemoryId) return;
-  target.linkedMemoryId = '';
-  renderNoteList();
-  if (id === state.selectedId) {
-    renderEditor();
-  }
-  await saveDraftNow(buildPinSaveDraft(target), { selectAfterSave: false });
-  showToast('已解除与哈基秘书记忆的关联');
-}
-
-async function togglePinNote(id) {
-  const target = await preparePinToggle(id);
-  if (!target) return;
-  target.pinned = !target.pinned;
-  if (target.pinned) {
-    target.shadowPinned = false;
+    note.linkedMemoryId = '';
   }
   sortNotesInPlace();
-  renderNoteList();
-  if (id === state.selectedId) {
-    renderEditor();
+  if (id === state.selectedId) renderEditor();
+  if (await queueSave(note, true)) {
+    if (action === 'shadow') showToast(note.shadowPinned ? '已设为影子置顶' : '已取消影子置顶');
+    if (action === 'unlink') showToast('已解除与哈基秘书记忆的关联');
   }
-  await saveDraftNow(buildPinSaveDraft(target), { selectAfterSave: false });
 }
 
-async function toggleShadowPinNote(id) {
-  const target = await preparePinToggle(id);
-  if (!target) return;
-  target.shadowPinned = !target.shadowPinned;
-  if (target.shadowPinned) {
-    target.pinned = false;
-  }
-  sortNotesInPlace();
-  renderNoteList();
-  if (id === state.selectedId) {
-    renderEditor();
-  }
-  await saveDraftNow(buildPinSaveDraft(target), { selectAfterSave: false });
-  showToast(
-    target.shadowPinned
-      ? '已设为影子置顶（收纳至顶部折叠区 · 不计待办 · 对 AI 隐身）'
-      : `已取消影子置顶，恢复至「${STATUS_LABELS[target.status] || '待启动'}」`
-  );
-}
+const unlinkMemoryFromNote = (id) => changeFlags(id, 'unlink');
+const togglePinNote = (id) => changeFlags(id, 'pin');
+const toggleShadowPinNote = (id) => changeFlags(id, 'shadow');
 
 async function handleCreateNote() {
+  if (busyAction) return;
   await flushPendingSave();
+  busyAction = true;
+  invalidateSnapshot();
   try {
-    const res = await app.callServerTool({
-      name: 'scratchpad_ui_save',
-      arguments: {
-        title: '新随笔',
-        body: '',
-        status: state.statusFilter !== 'all' && state.statusFilter !== 'done' && state.statusFilter !== 'archived'
-          ? state.statusFilter
-          : 'pending',
-        source: 'user',
-      },
+    const payload = await callUi('scratchpad_ui_save', {
+      title: '新随笔',
+      body: '',
+      source: 'user',
+      status: ['pending', 'discussing'].includes(state.statusFilter) ? state.statusFilter : 'pending',
     });
-    const payload = extractPayload(res);
-    if (payload?.note) {
-      state.notes.unshift(payload.note);
-      sortNotesInPlace();
-      if (payload.counts) state.counts = payload.counts;
-      if (payload.workspaces) state.workspaces = payload.workspaces;
-      state.selectedId = payload.note.id;
-      state.previewMode = false;
-      state.confirmDeleteId = '';
-      state.wsDropdownOpen = false;
-      closeContextMenu();
-      if (state.statusFilter === 'done' || state.statusFilter === 'archived') {
-        state.statusFilter = 'all';
-      }
-      renderAll();
-      const titleInput = document.getElementById('note-title');
-      if (titleInput) {
-        titleInput.focus();
-        titleInput.select();
-      }
-    }
+    if (!payload.note?.id) throw new Error('未收到保存回执。');
+    state.notes.unshift(payload.note);
+    sortNotesInPlace();
+    if (payload.counts) state.counts = payload.counts;
+    if (payload.workspaces) state.workspaces = payload.workspaces;
+    state.selectedId = payload.note.id;
+    state.previewMode = false;
+    state.confirmDeleteId = '';
+    state.wsDropdownOpen = false;
+    closeContextMenu();
+    if (['done', 'archived'].includes(state.statusFilter)) state.statusFilter = 'all';
+    renderAll();
+    document.getElementById('note-title')?.focus();
+    document.getElementById('note-title')?.select();
   } catch (err) {
-    showToast(err?.message || '新建随笔失败');
+    showToast(err?.message || '新建随笔失败，请重试。');
+  } finally {
+    invalidateSnapshot();
+    busyAction = false;
   }
 }
 
 async function handleDeleteNote(id) {
+  if (busyAction) return;
   if (state.confirmDeleteId !== id) {
+    await flushPendingSave();
+    if (state.selectedId !== id || busyAction) return;
     state.confirmDeleteId = id;
     renderEditor();
     return;
   }
-  if (state.saveTimer) {
-    clearTimeout(state.saveTimer);
-    state.saveTimer = null;
-  }
-  state.pendingDraft = null;
+  await flushPendingSave();
+  if (busyAction || state.selectedId !== id) return;
+  busyAction = true;
+  invalidateSnapshot();
   state.confirmDeleteId = '';
   try {
-    const res = await app.callServerTool({
-      name: 'scratchpad_ui_delete',
-      arguments: { id },
-    });
-    const payload = extractPayload(res);
+    const payload = await callUi('scratchpad_ui_delete', { id });
+    if (payload.id !== id || payload.deleted !== true) throw new Error('删除未获确认。');
+    dirtyIds.delete(id);
     state.notes = state.notes.filter((n) => n.id !== id);
-    if (payload?.counts) state.counts = payload.counts;
-    const visible = getFilteredRegularNotes();
-    state.selectedId = visible[0]?.id || state.notes[0]?.id || '';
+    if (payload.counts) state.counts = payload.counts;
+    state.selectedId = getFilteredRegularNotes()[0]?.id || '';
     showToast('已删除随笔');
-    renderAll();
   } catch (err) {
-    showToast(err?.message || '删除失败');
+    showToast(err?.message || '删除失败，随笔仍保留在面板。');
+  } finally {
+    invalidateSnapshot();
+    busyAction = false;
+    renderAll();
   }
 }
 
@@ -614,8 +611,8 @@ async function sendToConversation(note) {
       content: [{ type: 'text', text: msg }],
     });
     showToast('已发送到当前对话');
-  } catch (err) {
-    showToast(err?.message || '发送失败');
+  } catch {
+    showToast('发送失败，请重试。');
   }
 }
 
@@ -656,6 +653,7 @@ function mountShell() {
 
   document.getElementById('btn-new').addEventListener('click', handleCreateNote);
   document.getElementById('btn-refresh').addEventListener('click', async () => {
+    if (busyAction) return;
     await flushPendingSave();
     fetchList(true);
   });
@@ -711,7 +709,7 @@ function renderStatusTabs() {
   if (!el) return;
   el.innerHTML = STATUS_TABS.map((t) => {
     const active = state.statusFilter === t.id ? 'active' : '';
-    const count = state.counts[t.id] ?? 0;
+    const count = Number.isSafeInteger(state.counts[t.id]) ? state.counts[t.id] : 0;
     return `<button type="button" class="status-tab ${active}" data-status="${t.id}">${t.label} ${count}</button>`;
   }).join('');
 
@@ -726,7 +724,7 @@ function renderStatusTabs() {
 
 function buildNoteCardHtml(n, isShadowCard = false) {
   const active = n.id === state.selectedId ? 'active' : '';
-  const pinnedClass = isShadowCard ? 'is-shadow' : (n.pinned ? 'is-pinned' : '');
+  const pinnedClass = isShadowCard ? 'is-shadow' : n.pinned ? 'is-pinned' : '';
   const preview = (n.body || '').replace(/\s+/g, ' ').trim() || '（空白随笔）';
   const wsBadge = n.workspace ? `<span class="badge badge-ws">${escapeHtml(n.workspace)}</span>` : '';
   const linkBadge = n.linkedMemoryId
@@ -780,7 +778,8 @@ function renderNoteList() {
   const isShadowExpanded = state.shadowExpanded || (hasQuery && visibleShadows.length > 0);
 
   if (!showShadowDrawer && visibleRegular.length === 0) {
-    el.innerHTML = '<div class="empty-state">暂无匹配随笔<br/>点击右上角「+ 新建随笔」或直接在对话中让我帮你总结记入。</div>';
+    el.innerHTML =
+      '<div class="empty-state">暂无匹配随笔<br/>点击右上角「+ 新建随笔」或直接在对话中让我帮你总结记入。</div>';
     return;
   }
 
@@ -815,9 +814,8 @@ function renderNoteList() {
   if (visibleRegular.length > 0) {
     parts.push(visibleRegular.map((n) => buildNoteCardHtml(n, false)).join(''));
   } else {
-    const emptyText = hasQuery || state.statusFilter !== 'all'
-      ? '当前筛选下暂无常规随笔'
-      : '暂无常规随笔，可点击右上角「+ 新建随笔」';
+    const emptyText =
+      hasQuery || state.statusFilter !== 'all' ? '当前筛选下暂无常规随笔' : '暂无常规随笔，可点击右上角「+ 新建随笔」';
     parts.push(`<div class="empty-state empty-state-compact">${emptyText}</div>`);
   }
 
@@ -832,11 +830,12 @@ function renderNoteList() {
   }
 
   async function selectCard(nextId) {
-    if (!nextId || nextId === state.selectedId) return;
+    if (!nextId || nextId === state.selectedId || busyAction) return;
     await flushPendingSave();
     state.selectedId = nextId;
     state.confirmDeleteId = '';
     state.wsDropdownOpen = false;
+    state.saveHint = dirtyIds.has(nextId) ? '待保存...' : '';
     renderNoteList();
     renderEditor();
   }
@@ -905,13 +904,9 @@ function renderContextMenu() {
   }
 
   const isCurrentAndPreview = target.id === state.selectedId && state.previewMode;
-  const pinLabel = target.shadowPinned
-    ? '改为普通置顶'
-    : (target.pinned ? '取消置顶' : '置顶随笔');
+  const pinLabel = target.shadowPinned ? '改为普通置顶' : target.pinned ? '取消置顶' : '置顶随笔';
   const shadowTitle = target.shadowPinned ? '取消影子置顶' : '设为影子置顶';
-  const shadowDesc = target.shadowPinned
-    ? '恢复至常规列表与原状态计数'
-    : '常驻折叠小抄 · 不计待办 · 对 AI 隐身';
+  const shadowDesc = target.shadowPinned ? '恢复至常规列表与原状态计数' : '常驻折叠小抄 · 不计待办 · 对 AI 隐身';
 
   root.innerHTML = `
     <div class="context-menu" id="note-context-menu" role="menu" style="left:${state.contextMenu.x}px;top:${state.contextMenu.y}px;">
@@ -957,14 +952,14 @@ function renderContextMenu() {
         } else if (action === 'shadow-pin') {
           await toggleShadowPinNote(targetId);
         } else if (action === 'preview') {
+          if (busyAction) return;
+          await flushPendingSave();
           if (targetId !== state.selectedId) {
-            await flushPendingSave();
             state.selectedId = targetId;
             state.confirmDeleteId = '';
             state.wsDropdownOpen = false;
             state.previewMode = true;
           } else {
-            await flushPendingSave();
             state.previewMode = !state.previewMode;
           }
           renderNoteList();
@@ -995,9 +990,8 @@ function renderWorkspaceDropdown() {
   const allWorkspaces = collectWorkspaces();
   const rawVal = wsInput.value.trim();
   const q = rawVal.toLowerCase();
-  const filtered = state.wsDropdownShowAll || !q
-    ? allWorkspaces
-    : allWorkspaces.filter((w) => w.toLowerCase().includes(q));
+  const filtered =
+    state.wsDropdownShowAll || !q ? allWorkspaces : allWorkspaces.filter((w) => w.toLowerCase().includes(q));
 
   const exactMatch = rawVal && allWorkspaces.some((w) => w.toLowerCase() === q);
   const itemsHtml = [];
@@ -1032,7 +1026,7 @@ function renderWorkspaceDropdown() {
         state.wsDropdownOpen = false;
         state.wsDropdownShowAll = false;
         renderWorkspaceDropdown();
-        scheduleSave(true);
+        scheduleSave(true, 'workspace');
       });
     });
   }
@@ -1073,9 +1067,7 @@ function renderEditor() {
   }
 
   const isConfirming = state.confirmDeleteId === note.id;
-  const sendBtn = state.canSendMessage
-    ? '<button type="button" class="btn" id="btn-send">发到当前对话</button>'
-    : '';
+  const sendBtn = state.canSendMessage ? '<button type="button" class="btn" id="btn-send">发到当前对话</button>' : '';
   const linkPillHtml = note.linkedMemoryId
     ? `
         <span class="link-pill" title="已绑定哈基秘书记忆 ${escapeHtml(note.linkedMemoryId)}：推进时可互相印证，哈基秘书遗忘后将自动同步删除本条">
@@ -1139,7 +1131,7 @@ function renderEditor() {
       if (!current) return;
       current.status = e.target.value;
       renderNoteList();
-      scheduleSave(true);
+      scheduleSave(true, 'status');
     });
   }
 
@@ -1201,7 +1193,7 @@ function renderEditor() {
       state.wsDropdownOpen = true;
       state.wsDropdownShowAll = false;
       renderWorkspaceDropdown();
-      scheduleSave(false);
+      scheduleSave(false, 'workspace');
     });
     wsInput.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && state.wsDropdownOpen) {
@@ -1228,8 +1220,10 @@ function renderEditor() {
   for (const fieldId of ['note-title', 'note-tags', 'note-body']) {
     const inputEl = document.getElementById(fieldId);
     if (!inputEl) continue;
-    inputEl.addEventListener('input', () => scheduleSave(false));
-    inputEl.addEventListener('blur', () => flushPendingSave());
+    inputEl.addEventListener('input', () => scheduleSave(false, fieldId.slice('note-'.length)));
+    inputEl.addEventListener('blur', () => {
+      flushPendingSave();
+    });
   }
 }
 
@@ -1251,9 +1245,9 @@ async function bootstrap() {
   mountShell();
   renderAll();
 
-  // 按 MCP Apps 规范：先绑定事件处理器，再 connect()
   app.ontoolinput = ({ arguments: args }) => {
     if (!args || typeof args !== 'object') return;
+    if (dirtyIds.size || saveTask || busyAction || editorFocused()) return;
     if (args.status && STATUS_TABS.some((t) => t.id === args.status)) {
       state.statusFilter = args.status;
     }
@@ -1275,35 +1269,66 @@ async function bootstrap() {
       clearTimeout(state.fallbackTimer);
       state.fallbackTimer = null;
     }
-    if (payload.initialStatus && STATUS_TABS.some((t) => t.id === payload.initialStatus)) {
+    const safeToNavigate = !dirtyIds.size && !saveTask && !busyAction && !editorFocused();
+    if (safeToNavigate && payload.initialStatus && STATUS_TABS.some((t) => t.id === payload.initialStatus)) {
       state.statusFilter = payload.initialStatus;
     }
-    if (typeof payload.initialQuery === 'string') {
+    if (safeToNavigate && typeof payload.initialQuery === 'string') {
       state.query = payload.initialQuery;
       const searchEl = document.getElementById('search-input');
       if (searchEl) searchEl.value = state.query;
     }
-    if (typeof payload.initialNoteId === 'string' && payload.initialNoteId) {
+    if (safeToNavigate && typeof payload.initialNoteId === 'string' && payload.initialNoteId) {
       state.selectedId = payload.initialNoteId;
     }
-    if (payload.initialSnapshot) {
-      state.hydratedFromToolResult = true;
-      applySnapshot(payload.initialSnapshot);
-      renderAll();
+    const warm = result?._meta?.['agy-scratchpad/initialSnapshot'] || payload.initialSnapshot;
+    const first = !state.hydratedFromToolResult && !state.notes.length && !readEpoch;
+    state.hydratedFromToolResult = true;
+    if (first && safeToNavigate && warm) {
+      ++readEpoch;
+      applySnapshot(warm);
       notifyPrunedLinked(payload.prunedLinked);
       return;
     }
     fetchList(false);
   };
 
-  app.ontoolcancelled = ({ reason }) => {
+  app.ontoolcancelled = () => {
     state.loading = false;
-    showToast(reason ? `已取消：${reason}` : '操作已取消');
+    showToast('操作已取消');
     renderAll();
+  };
+
+  const stopAutoSync = () => {
+    if (state.autoSyncTimer) {
+      clearInterval(state.autoSyncTimer);
+      state.autoSyncTimer = null;
+    }
+    if (state.focusSyncTimer) {
+      clearTimeout(state.focusSyncTimer);
+      state.focusSyncTimer = null;
+    }
+  };
+  const scheduleFocusSync = () => {
+    if (state.focusSyncTimer) clearTimeout(state.focusSyncTimer);
+    state.focusSyncTimer = setTimeout(() => {
+      state.focusSyncTimer = null;
+      syncIfChanged('focus');
+    }, 300);
   };
 
   app.onhostcontextchanged = (ctx) => {
     applyHostCtx(ctx);
+  };
+
+  app.onteardown = async () => {
+    try {
+      await flushPendingSave();
+    } catch {
+      // 单条保存失败不阻断面板关闭
+    }
+    stopAutoSync();
+    return {};
   };
 
   try {
@@ -1319,9 +1344,22 @@ async function bootstrap() {
         }
       }, 300);
     }
-  } catch (err) {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') scheduleFocusSync();
+      else if (!busyAction && dirtyIds.size) flushPendingSave();
+    });
+    window.addEventListener('focus', scheduleFocusSync);
+    window.addEventListener('beforeunload', () => {
+      if ((dirtyIds.size > 0 || saveTask) && !busyAction) {
+        flushPendingSave();
+      }
+    });
+    state.autoSyncTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') syncIfChanged('poll');
+    }, 3000);
+  } catch {
     state.loading = false;
-    state.error = err?.message || '连接 Antigravity 宿主失败，请重试';
+    state.error = '连接 Antigravity 宿主失败，请重试';
     renderAll();
   }
 }

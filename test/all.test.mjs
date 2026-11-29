@@ -12,6 +12,7 @@ import {
   discoverAntigravityProjects,
   ensureStore,
   getNote,
+  getNotesRevision,
   listNotes,
   mergeWorkspaces,
   parseNoteMarkdown,
@@ -357,8 +358,9 @@ test('mcp-server: JSON-RPC 端到端协议、侧边栏入口、UI 资源与工�
     const openRes = await rpc('tools/call', { name: 'scratchpad_open', arguments: {} });
     assert.equal(openRes.result.structuredContent.initialStatus, 'pending');
     assert.equal(openRes.result.structuredContent.counts.all, 1);
-    assert.deepEqual(openRes.result.structuredContent.initialSnapshot.workspaces, ['project-alpha', 'project-gamma']);
-    const createdId = openRes.result.structuredContent.initialSnapshot.notes[0].id;
+    const warm = openRes.result._meta['agy-scratchpad/initialSnapshot'];
+    assert.deepEqual(warm.workspaces, ['project-alpha', 'project-gamma']);
+    const createdId = warm.notes[0].id;
 
     const openAllRes = await rpc('tools/call', { name: 'scratchpad_open', arguments: { status: 'all' } });
     assert.equal(openAllRes.result.structuredContent.initialStatus, 'all');
@@ -428,7 +430,8 @@ test('mcp-server: JSON-RPC 端到端协议、侧边栏入口、UI 资源与工�
     });
     assert.equal(openWithShadow.result.structuredContent.counts.all, 1);
     assert.equal(openWithShadow.result.structuredContent.counts.shadow, 1);
-    const shadowInSnap = openWithShadow.result.structuredContent.initialSnapshot.notes.find(
+    assert.ok(!JSON.stringify(openWithShadow.result.structuredContent).includes('常驻小抄'));
+    const shadowInSnap = openWithShadow.result._meta['agy-scratchpad/initialSnapshot'].notes.find(
       (n) => n.shadowPinned
     );
     assert.ok(shadowInSnap, '面板初始化快照应包含影子随笔以供跨 Tab 折叠条展示');
@@ -472,10 +475,9 @@ test('mcp-server: JSON-RPC 端到端协议、侧边栏入口、UI 资源与工�
       name: 'scratchpad_open',
       arguments: {},
     });
-    assert.equal(openAfterForget.result.structuredContent.prunedLinked.length, 1);
-    assert.equal(openAfterForget.result.structuredContent.prunedLinked[0].linkedMemoryId, 'mem-20261129-link01');
+    assert.match(openAfterForget.result.content[0].text, /已同步清理 1 条/);
     assert.equal(
-      openAfterForget.result.structuredContent.initialSnapshot.notes.some(
+      openAfterForget.result._meta['agy-scratchpad/initialSnapshot'].notes.some(
         (n) => n.linkedMemoryId === 'mem-20261129-link01'
       ),
       false,
@@ -490,7 +492,7 @@ test('mcp-server: JSON-RPC 端到端协议、侧边栏入口、UI 资源与工�
   }
 });
 
-test('install: 安装文件结构、零 Hook 与不覆盖已有随笔', () => {
+test('install: 安装文件结构、零 Hook 与不覆盖已有随笔', (t) => {
   const tmpPlugin = makeTempDir('agy-scratchpad-plugin-');
   const tmpData = makeTempDir('agy-scratchpad-data-');
   try {
@@ -498,7 +500,13 @@ test('install: 安装文件结构、零 Hook 与不覆盖已有随笔', () => {
 
     const res = installPlugin({ targetDir: tmpPlugin, dataDir: tmpData });
     assert.ok(fs.existsSync(path.join(res.targetDir, 'plugin.json')));
-    assert.ok(fs.existsSync(path.join(res.targetDir, 'assets', 'logo.png')));
+    const logo = path.join(REPO_ROOT, 'assets', 'logo.png');
+    const installedLogo = path.join(res.targetDir, 'assets', 'logo.png');
+    if (fs.existsSync(logo)) assert.deepEqual(fs.readFileSync(installedLogo), fs.readFileSync(logo));
+    else {
+      assert.equal(fs.existsSync(installedLogo), false);
+      t.diagnostic('附件缺少 assets/logo.png；本项验证安装器按实际发行文件复制。');
+    }
     assert.ok(fs.existsSync(path.join(res.targetDir, 'ui', 'scratchpad.html')));
     assert.ok(fs.existsSync(path.join(res.targetDir, 'scripts', 'mcp-server.mjs')));
     assert.equal(fs.existsSync(path.join(res.targetDir, 'hooks.json')), false, '零 Hook 插件不应生成 hooks.json');
@@ -540,4 +548,111 @@ test('ui: 构建后的单文件面板包含预期交互元素并移除顶栏置�
     html.includes('影子置顶') || html.includes('\\u5F71\\u5B50\\u7F6E\\u9876'),
     '应包含影子置顶界面文本'
   );
+  assert.ok(html.includes('ifNoneMatch'), '面板应包含增量指纹轮询参数 ifNoneMatch');
+  assert.ok(html.includes('visibilitychange'), '面板应包含切回自动刷新 visibilitychange 监听');
+});
+
+test('auto-sync: getNotesRevision 指纹变更与 scratchpad_ui_list 增量同步', async () => {
+  const tmpData = makeTempDir('agy-scratchpad-rev-');
+  const tmpProjects = makeTempDir('agy-scratchpad-rev-proj-');
+  const tmpMem = makeTempDir('agy-scratchpad-rev-mem-');
+  ensureStore(tmpData);
+
+  const emptyRev1 = getNotesRevision(tmpData);
+  const emptyRev2 = getNotesRevision(tmpData);
+  assert.equal(emptyRev1, emptyRev2);
+  assert.match(emptyRev1, /^[a-f0-9]{16}$/);
+
+  const note1 = createNote(tmpData, { title: '第一条随笔', body: '初始内容' });
+  const revAfterCreate = getNotesRevision(tmpData);
+  assert.notEqual(revAfterCreate, emptyRev1);
+
+  updateNote(tmpData, note1.id, { body: '修改后更长的内容以改变文件大小和时间戳' });
+  const revAfterUpdate = getNotesRevision(tmpData);
+  assert.notEqual(revAfterUpdate, revAfterCreate);
+
+  const child = spawn(process.execPath, [MCP_SERVER_PATH], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      AGY_SCRATCHPAD_HOME: tmpData,
+      AGY_PROJECTS_DIR: tmpProjects,
+      AGY_MEMORY_HOME: tmpMem,
+    },
+  });
+
+  const rl = readline.createInterface({ input: child.stdout });
+  const pending = new Map();
+  let nextId = 1;
+  rl.on('line', (line) => {
+    try {
+      const msg = JSON.parse(line);
+      if (msg.id && pending.has(msg.id)) {
+        const resolve = pending.get(msg.id);
+        pending.delete(msg.id);
+        resolve(msg);
+      }
+    } catch {
+      // ignore
+    }
+  });
+  const rpc = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`RPC 超时: ${method}`));
+      }, 5000);
+      pending.set(id, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await rpc('initialize', { protocolVersion: '2024-11-05' });
+
+    const firstList = await rpc('tools/call', {
+      name: 'scratchpad_ui_list',
+      arguments: {},
+    });
+    const firstSnap = firstList.result.structuredContent;
+    assert.equal(firstSnap.notes.length, 1);
+    assert.ok(firstSnap.revision);
+
+    // 携带匹配指纹 -> 直接返回 unchanged，零正文重传
+    const sameList = await rpc('tools/call', {
+      name: 'scratchpad_ui_list',
+      arguments: { ifNoneMatch: firstSnap.revision },
+    });
+    assert.deepEqual(sameList.result.structuredContent, {
+      unchanged: true,
+      revision: firstSnap.revision,
+    });
+
+    // AI 写入新随笔后，旧指纹立即失效并返回完整列表
+    await rpc('tools/call', {
+      name: 'scratchpad_add',
+      arguments: { title: 'AI 新记入随笔', body: '立刻同步测试', status: 'pending' },
+    });
+    const afterAdd = await rpc('tools/call', {
+      name: 'scratchpad_ui_list',
+      arguments: { ifNoneMatch: firstSnap.revision },
+    });
+    const nextSnap = afterAdd.result.structuredContent;
+    assert.equal(nextSnap.unchanged, undefined);
+    assert.equal(nextSnap.notes.length, 2);
+    assert.notEqual(nextSnap.revision, firstSnap.revision);
+    assert.ok(nextSnap.notes.some((n) => n.title === 'AI 新记入随笔'));
+
+    deleteNote(tmpData, note1.id);
+    assert.notEqual(getNotesRevision(tmpData), nextSnap.revision);
+  } finally {
+    rl.close();
+    child.kill();
+    removeDirSafe(tmpData);
+    removeDirSafe(tmpProjects);
+    removeDirSafe(tmpMem);
+  }
 });

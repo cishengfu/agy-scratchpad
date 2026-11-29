@@ -2,54 +2,69 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { atomicWriteFile, ensureStore } from '../lib/store.mjs';
+import { atomicWriteFile, ensureStore, readUtf8File } from '../lib/store.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-/**
- * 解析命令行 --target 与 --data-dir 参数。
- * @param {string[]} argv
- */
 function parseArgs(argv) {
   let targetDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-scratchpad');
-  let dataDir = path.join(os.homedir(), '.agy-scratchpad');
+  let dataDir;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--target' && argv[i + 1]) {
-      targetDir = path.resolve(argv[++i]);
-    } else if (arg === '--data-dir' && argv[i + 1]) {
-      dataDir = path.resolve(argv[++i]);
+    if (!['--target', '--data-dir'].includes(arg) || !argv[i + 1]?.trim() || argv[i + 1].startsWith('--')) {
+      throw new Error('请提供完整的 --target 或 --data-dir 参数。');
     }
+    const value = path.resolve(argv[++i]);
+    if (arg === '--target') targetDir = value;
+    else dataDir = value;
   }
   return { targetDir, dataDir };
 }
 
-/**
- * 复制单个文件到目标路径（自动创建父目录）。
- * @param {string} src
- * @param {string} dst
- */
-function copyFileEnsure(src, dst) {
-  fs.mkdirSync(path.dirname(dst), { recursive: true });
-  fs.copyFileSync(src, dst);
+function assertNoChildSymlink(rootDir, relativePath) {
+  let current = rootDir;
+  for (const part of relativePath.split(/[\\/]/).filter(Boolean)) {
+    current = path.join(current, part);
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) return;
+    if (stat.isSymbolicLink()) {
+      throw new Error(`目标目录内包含符号链接（${relativePath}），已停止安装。`);
+    }
+  }
 }
 
-/**
- * 递归复制目录。
- * @param {string} srcDir
- * @param {string} dstDir
- */
-function copyDirRecursive(srcDir, dstDir) {
-  fs.mkdirSync(dstDir, { recursive: true });
-  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    const srcPath = path.join(srcDir, entry.name);
-    const dstPath = path.join(dstDir, entry.name);
-    if (entry.isDirectory()) {
-      copyDirRecursive(srcPath, dstPath);
-    } else {
-      copyFileEnsure(srcPath, dstPath);
-    }
+function collectPackageFiles(relative) {
+  const src = path.join(REPO_ROOT, relative);
+  const stat = fs.lstatSync(src);
+  if (stat.isDirectory() && !stat.isSymbolicLink()) {
+    return fs.readdirSync(src).flatMap((name) => collectPackageFiles(path.join(relative, name)));
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error(`插件源文件异常：${relative}`);
+  }
+  return [relative];
+}
+
+function within(parent, child) {
+  const rel = path.relative(parent, child);
+  return !rel || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+function expectObject(value, message = '安装配置格式无效。') {
+  if (value === undefined) return {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(message);
+  return value;
+}
+
+function readConfigFile(file) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return {};
+  if (!stat.isFile()) throw new Error('已有安装配置路径不是普通文件。');
+  try {
+    return expectObject(JSON.parse(readUtf8File(file)));
+  } catch {
+    throw new Error('已有安装配置无法完整读取，原文件已保留。');
   }
 }
 
@@ -58,59 +73,99 @@ function copyDirRecursive(srcDir, dstDir) {
  * @param {{ targetDir?: string, dataDir?: string }} [opts]
  */
 export function installPlugin(opts = {}) {
-  const targetDir = opts.targetDir || path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-scratchpad');
-  const dataDir = opts.dataDir || path.join(os.homedir(), '.agy-scratchpad');
-
-  const uiHtmlPath = path.join(REPO_ROOT, 'ui', 'scratchpad.html');
-  if (!fs.existsSync(uiHtmlPath)) {
-    throw new Error(`未找到构建后的面板 HTML：${uiHtmlPath}（请先执行 npm run build:ui）`);
-  }
-
-  fs.mkdirSync(targetDir, { recursive: true });
-
-  copyFileEnsure(path.join(REPO_ROOT, 'plugin.json'), path.join(targetDir, 'plugin.json'));
-  copyFileEnsure(path.join(REPO_ROOT, 'README.md'), path.join(targetDir, 'README.md'));
-  copyFileEnsure(path.join(REPO_ROOT, 'rules', 'AGENTS.md'), path.join(targetDir, 'rules', 'AGENTS.md'));
-  copyDirRecursive(path.join(REPO_ROOT, 'lib'), path.join(targetDir, 'lib'));
-  if (fs.existsSync(path.join(REPO_ROOT, 'assets'))) {
-    copyDirRecursive(path.join(REPO_ROOT, 'assets'), path.join(targetDir, 'assets'));
-  }
-  copyFileEnsure(uiHtmlPath, path.join(targetDir, 'ui', 'scratchpad.html'));
-  copyFileEnsure(
-    path.join(REPO_ROOT, 'scripts', 'mcp-server.mjs'),
-    path.join(targetDir, 'scripts', 'mcp-server.mjs')
+  const targetDir = path.resolve(
+    opts.targetDir || path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-scratchpad')
   );
+  if (
+    within(targetDir, REPO_ROOT) ||
+    ['lib', 'assets', 'scripts', 'ui', 'rules'].some((name) => within(path.join(REPO_ROOT, name), targetDir))
+  ) {
+    throw new Error('插件目录与源码目录存在冲突。');
+  }
+
+  const targetStat = fs.lstatSync(targetDir, { throwIfNoEntry: false });
+  if (targetStat && !targetStat.isDirectory() && !targetStat.isSymbolicLink()) {
+    throw new Error('目标安装路径已存在且不是目录。');
+  }
+  if (fs.existsSync(targetDir) && fs.readdirSync(targetDir).length > 0) {
+    if (readConfigFile(path.join(targetDir, 'plugin.json')).name !== 'agy-scratchpad') {
+      throw new Error('请选择空目录或已有的哈基随笔插件目录。');
+    }
+    if (fs.lstatSync(path.join(targetDir, 'hooks.json'), { throwIfNoEntry: false })) {
+      throw new Error('目标目录存在 hooks.json，请核实插件目录归属。');
+    }
+  }
+
+  const builtHtml = path.join(REPO_ROOT, 'ui', 'scratchpad.html');
+  if (!fs.statSync(builtHtml, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error('缺少面板 HTML，请先执行 npm run build:ui。');
+  }
+
+  const entries = ['plugin.json', 'README.md', 'rules/AGENTS.md', 'lib', 'ui/scratchpad.html', 'scripts/mcp-server.mjs'];
+  if (fs.statSync(path.join(REPO_ROOT, 'assets'), { throwIfNoEntry: false })?.isDirectory()) {
+    entries.push('assets');
+  }
+  const files = entries.flatMap(collectPackageFiles);
+  for (const file of files) {
+    assertNoChildSymlink(targetDir, file);
+  }
+  assertNoChildSymlink(targetDir, 'mcp_config.json');
 
   const mcpServerPath = path.join(targetDir, 'scripts', 'mcp-server.mjs');
-  const mcpConfig = {
-    mcpServers: {
-      'agy-scratchpad': {
-        command: process.execPath,
-        args: [mcpServerPath],
-        env: {
-          AGY_SCRATCHPAD_HOME: dataDir,
-        },
-        tools: {
-          scratchpad_open: { eager: true },
-          scratchpad_add: { eager: true },
-          scratchpad_list: { eager: true },
-          scratchpad_update: { eager: true },
-        },
-      },
+  const configFile = path.join(targetDir, 'mcp_config.json');
+  const config = readConfigFile(configFile);
+  const servers = expectObject(config.mcpServers);
+  const own = expectObject(servers['agy-scratchpad']);
+  const env = expectObject(own.env);
+  const previousHome = env.AGY_SCRATCHPAD_HOME;
+  if (
+    !opts.dataDir &&
+    previousHome !== undefined &&
+    previousHome !== '' &&
+    (typeof previousHome !== 'string' ||
+      !path.isAbsolute(previousHome) ||
+      (process.platform === 'win32' && path.parse(previousHome).root.length <= 1))
+  ) {
+    throw new Error('已有随笔数据目录无效，请使用 --data-dir 指定完整绝对路径。');
+  }
+
+  const dataDir = path.resolve(opts.dataDir || previousHome || path.join(os.homedir(), '.agy-scratchpad'));
+  if (within(dataDir, targetDir) || within(targetDir, dataDir) || dataDir === path.parse(dataDir).root) {
+    throw new Error('随笔数据目录与插件目录或磁盘根目录冲突。');
+  }
+
+  const tools = { ...expectObject(own.tools) };
+  for (const tool of ['scratchpad_open', 'scratchpad_add', 'scratchpad_list', 'scratchpad_update']) {
+    tools[tool] = { ...expectObject(tools[tool]), eager: true };
+  }
+  config.mcpServers = {
+    ...servers,
+    'agy-scratchpad': {
+      ...own,
+      command: process.execPath,
+      args: [mcpServerPath],
+      env: { ...env, AGY_SCRATCHPAD_HOME: dataDir },
+      tools,
     },
   };
-  atomicWriteFile(path.join(targetDir, 'mcp_config.json'), JSON.stringify(mcpConfig, null, 2) + '\n');
 
   ensureStore(dataDir);
+  for (const file of files) {
+    atomicWriteFile(path.join(targetDir, file), fs.readFileSync(path.join(REPO_ROOT, file)));
+  }
+  atomicWriteFile(configFile, JSON.stringify(config, null, 2) + '\n');
 
   return { targetDir, dataDir, mcpServerPath };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const { targetDir, dataDir } = parseArgs(process.argv.slice(2));
-  const res = installPlugin({ targetDir, dataDir });
-  console.log(`已安装 agy-scratchpad（哈基随笔）到: ${res.targetDir}`);
-  console.log(`随笔本数据目录已就绪（未覆盖已有随笔）: ${res.dataDir}`);
-  console.log('可在 Antigravity 左侧栏「插件 -> 哈基随笔」直接打开面板。');
+  try {
+    const res = installPlugin(parseArgs(process.argv.slice(2)));
+    console.log(`已安装哈基随笔（agy-scratchpad）到: ${res.targetDir}`);
+    console.log(`随笔数据目录已就绪（未覆盖现有随笔）: ${res.dataDir}`);
+  } catch (err) {
+    console.error(`[agy-scratchpad:install] ${err?.message || err}`);
+    process.exitCode = 1;
+  }
 }
