@@ -1,7 +1,13 @@
 <div align="center">
-  <img src="./assets/logo.png" width="128" alt="哈基随笔 · AGY Scratchpad" />
+  <img src="./assets/logo.png" width="140" alt="哈基随笔 · AGY Scratchpad" />
   <h1>哈基随笔 · AGY Scratchpad</h1>
   <p>专为 Google Antigravity 打造的零 Hook 侧边栏灵感与延后待办暂存本</p>
+  <p>
+    <img src="https://img.shields.io/badge/version-v0.2.0-blue?style=flat-square" alt="version" />
+    <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="license" />
+    <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="node" />
+    <img src="https://img.shields.io/badge/hooks-zero-purple?style=flat-square" alt="zero-hooks" />
+  </p>
 </div>
 
 写代码或聊方案时，经常会突然冒出一些“现在还不能动手，但过会儿绝对会忘”的想法或讨论线索——直接放进正式长期记忆容易混杂未验证的临时点子，放着不管又容易沉在长对话里。**哈基随笔（AGY Scratchpad）** 给你一个常驻 Antigravity 左侧栏「插件」分类的双栏 Markdown 小本子，并能与开源长期记忆插件 [`agy-memory`](https://github.com/cishengfu/agy-memory) 零耦合按需联动。
@@ -18,6 +24,11 @@
 - **纯文本独立存储**：每条随笔单独存为 `~/.agy-scratchpad/notes/<id>.md`（单行 JSON-YAML Frontmatter + Markdown 正文，支持 `AGY_SCRATCHPAD_HOME` 覆盖），升级绝不覆盖已有数据。
 
 ## 快速安装（Node.js >= 20）
+
+> 🤖 **懒人一键安装**：直接把下面这句话发给 Antigravity，让 Agent 替你克隆、验测并装好：
+> ```text
+> 请帮我把 https://github.com/cishengfu/agy-scratchpad 克隆到本地，先跑完 node --test test/all.test.mjs 确认全绿，再运行 node scripts/install.mjs 完成安装（仓库已内置构建好的 ui/scratchpad.html，无需额外 npm install）。
+> ```
 
 ```bash
 git clone https://github.com/cishengfu/agy-scratchpad.git
@@ -53,14 +64,18 @@ npm test               # 运行存储、只读墓碑同步、MCP JSON-RPC、安�
 npm run install:plugin # 热更新到 ~/.gemini/config/plugins/agy-scratchpad（绝不覆盖 ~/.agy-scratchpad 数据）
 ```
 
-## Antigravity 开源插件家族与联动
+## 🐱 哈基开源插件家族与联动
 
-- [`agy-ctx-guard`](https://github.com/cishengfu/agy-ctx-guard)：哈基的上下文哨兵 · 上下文保护与无缝续接守卫（自动检测并协同 `agy-memory` 提示收口）
-- [`farsight`](https://github.com/cishengfu/farsight)：哈基的远视主义 · 小步快跑但先看终局的架构协作约束
-- [`agy-memory`](https://github.com/cishengfu/agy-memory)：哈基秘书 · 跨工作区长期记忆、跨区主题双链与清醒梦体检（与本项目支持条件性双写及遗忘同步清理）
-- [`agy-pocket`](https://github.com/cishengfu/agy-pocket)：随身哈基米 · U 盘端到端加密便携随身包与借机清痕还原（支持打包同步本随笔库等家族资产）
-- [`agy-scratchpad`](https://github.com/cishengfu/agy-scratchpad)：哈基随笔 · 零 Hook 侧边栏灵感暂存本与影子置顶小抄（**本项目**，与 `agy-memory` 联动防走歪，支持接收 `agy-pulse` 情报转存）
-- [`agy-pulse`](https://github.com/cishengfu/agy-pulse)：哈基信使 · 零 Token 主动情报巡检、永久侧边栏消息流与双模对话（直聊可只读参考本随笔非影子条目摘要，并支持转存情报到随笔本）
+六款插件全部采用「毛绒简笔白猫」视觉与独立数据目录，**零侵入可单独安装**，组合使用时按需自动联动：
+
+| 插件 | 仓库 | 核心定位 | 家族联动亮点 |
+| :--- | :--- | :--- | :--- |
+| **哈基秘书** | [`agy-memory`](https://github.com/cishengfu/agy-memory) | 跨工作区长期记忆、主题 `[[双链]]`、清醒梦体检与多端分片同步 | 记忆核心中枢：与随笔条件联动防走歪，为信使直聊提供只读摘要，被随身哈基米全量加密带走 |
+| **随身哈基米** | [`agy-pocket`](https://github.com/cishengfu/agy-pocket) | U 盘 AES-256-GCM 加密随身包、永久换机与借机零残留清痕还原 | 统一打包同步全家族插件、记忆库、随笔本与哨兵配置，并支持借机增量归巢合并 |
+| **哈基随笔（当前项目）** | [`agy-scratchpad`](https://github.com/cishengfu/agy-scratchpad) | 零 Hook 侧边栏双栏 Markdown 暂存本与影子置顶常驻小抄 | 与哈基秘书条件性双写并只读探测墓碑自动清理，接收哈基信使一键转存情报 |
+| **哈基信使** | [`agy-pulse`](https://github.com/cishengfu/agy-pulse) | 零 Token GitHub 主动情报巡检、永久侧边栏消息流与双模对话 | 消息流不占主会话上下文；直聊可只读参考记忆与随笔摘要（跳过影子小抄），支持一键转存随笔 |
+| **哈基的上下文哨兵** | [`agy-ctx-guard`](https://github.com/cishengfu/agy-ctx-guard) | 零依赖黄金舒适区双标尺 Token 水位监控与三档防降智提醒 | 高水位时自动探测本机是否安装哈基秘书，提示收口沉淀并无缝新开会话交接 |
+| **哈基的远视主义** | [`farsight`](https://github.com/cishengfu/farsight) | 轻量全局架构协作规则：先看终局、小步快跑、低成本顺手留门 | 配合哈基秘书沉淀架构决定，用哈基随笔承接显式标出的「暂缓项与预留门」 |
 
 ## License
 
