@@ -55,8 +55,8 @@ npm run install:plugin # 热更新到 ~/.gemini/config/plugins/agy-scratchpad（
 
 ## Antigravity 开源插件家族与联动
 
-- [`agy-ctx-guard`](https://github.com/cishengfu/agy-ctx-guard)：上下文保护与无缝续接守卫（自动检测并协同 `agy-memory` 提示收口）
-- [`farsight`](https://github.com/cishengfu/farsight)：远视主义 · 小步快跑但先看终局的架构协作约束
+- [`agy-ctx-guard`](https://github.com/cishengfu/agy-ctx-guard)：哈基的上下文哨兵 · 上下文保护与无缝续接守卫（自动检测并协同 `agy-memory` 提示收口）
+- [`farsight`](https://github.com/cishengfu/farsight)：哈基的远视主义 · 小步快跑但先看终局的架构协作约束
 - [`agy-memory`](https://github.com/cishengfu/agy-memory)：哈基秘书 · 跨工作区长期记忆、跨区主题双链与清醒梦体检（与本项目支持条件性双写及遗忘同步清理）
 - [`agy-pocket`](https://github.com/cishengfu/agy-pocket)：随身哈基米 · U 盘端到端加密便携随身包与借机清痕还原（支持打包同步本随笔库等家族资产）
 - [`agy-scratchpad`](https://github.com/cishengfu/agy-scratchpad)：哈基随笔 · 零 Hook 侧边栏灵感暂存本与影子置顶小抄（**本项目**，与 `agy-memory` 联动防走歪，支持接收 `agy-pulse` 情报转存）

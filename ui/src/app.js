@@ -25,7 +25,7 @@ const state = {
   notes: [],
   counts: { all: 0, pending: 0, discussing: 0, done: 0, archived: 0, shadow: 0 },
   workspaces: [],
-  statusFilter: 'all',
+  statusFilter: 'pending',
   query: '',
   selectedId: '',
   shadowExpanded: false,

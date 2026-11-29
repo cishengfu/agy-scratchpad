@@ -69,8 +69,8 @@ const TOOLS = [
       properties: {
         status: {
           type: 'string',
-          enum: VALID_STATUSES,
-          description: '可选初始状态筛选：pending（待启动）/ discussing（讨论中）/ done（已转化）/ archived（已归档）。',
+          enum: ['all', ...VALID_STATUSES],
+          description: '可选初始状态筛选：all（全部）/ pending（待启动，默认）/ discussing（讨论中）/ done（已转化）/ archived（已归档）。',
         },
         query: {
           type: 'string',
@@ -349,9 +349,17 @@ function handleToolCall(name, args = {}) {
       includeShadow: true,
     });
     snap.workspaces = mergeWorkspaces(snap.workspaces, discoverAntigravityProjects());
-    const initialStatus = VALID_STATUSES.includes(args.status) ? args.status : 'all';
     const initialQuery = typeof args.query === 'string' ? args.query.trim() : '';
     const initialNoteId = typeof args.noteId === 'string' ? args.noteId.trim() : '';
+    let initialStatus = 'pending';
+    if (args.status === 'all' || VALID_STATUSES.includes(args.status)) {
+      initialStatus = args.status;
+    } else if (initialNoteId) {
+      const targetNote = snap.notes.find((n) => n.id === initialNoteId);
+      if (targetNote && !targetNote.shadowPinned && VALID_STATUSES.includes(targetNote.status)) {
+        initialStatus = targetNote.status;
+      }
+    }
     const snapBytes = Buffer.byteLength(JSON.stringify(snap), 'utf8');
     const structured = {
       initialStatus,

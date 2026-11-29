@@ -355,9 +355,13 @@ test('mcp-server: JSON-RPC 端到端协议、侧边栏入口、UI 资源与工�
     assert.match(addRes.result.content[0].text, /已记入哈基随笔/);
 
     const openRes = await rpc('tools/call', { name: 'scratchpad_open', arguments: {} });
+    assert.equal(openRes.result.structuredContent.initialStatus, 'pending');
     assert.equal(openRes.result.structuredContent.counts.all, 1);
     assert.deepEqual(openRes.result.structuredContent.initialSnapshot.workspaces, ['project-alpha', 'project-gamma']);
     const createdId = openRes.result.structuredContent.initialSnapshot.notes[0].id;
+
+    const openAllRes = await rpc('tools/call', { name: 'scratchpad_open', arguments: { status: 'all' } });
+    assert.equal(openAllRes.result.structuredContent.initialStatus, 'all');
 
     const uiListRes = await rpc('tools/call', { name: 'scratchpad_ui_list', arguments: {} });
     assert.deepEqual(uiListRes.result.structuredContent.workspaces, ['project-alpha', 'project-gamma']);
@@ -371,6 +375,12 @@ test('mcp-server: JSON-RPC 端到端协议、侧边栏入口、UI 资源与工�
       },
     });
     assert.match(updateRes.result.content[0].text, /讨论中/);
+
+    const openByNoteIdRes = await rpc('tools/call', {
+      name: 'scratchpad_open',
+      arguments: { noteId: createdId },
+    });
+    assert.equal(openByNoteIdRes.result.structuredContent.initialStatus, 'discussing');
 
     const uiSaveRes = await rpc('tools/call', {
       name: 'scratchpad_ui_save',
@@ -525,6 +535,7 @@ test('ui: 构建后的单文件面板包含预期交互元素并移除顶栏置�
   assert.ok(html.includes('badge-link'), '应包含卡片联动角标样式与逻辑');
   assert.ok(html.includes('link-pill'), '应包含编辑器联动胶囊样式');
   assert.ok(html.includes('btn-unlink-memory'), '应包含一键解除记忆关联按钮');
+  assert.match(html, /statusFilter\s*:\s*['"]pending['"]/, '默认状态筛选应为待启动 pending');
   assert.ok(
     html.includes('影子置顶') || html.includes('\\u5F71\\u5B50\\u7F6E\\u9876'),
     '应包含影子置顶界面文本'

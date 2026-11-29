@@ -1,6 +1,6 @@
 {
   "name": "agy-scratchpad",
-  "displayName": "哈基随笔",
+  "displayName": "哈基随笔 · AGY Scratchpad",
   "version": "0.2.0",
   "logo": "assets/logo.png",
   "description": "哈基随笔（AGY Scratchpad）：Antigravity 零 Hook 侧边栏灵感与延后待办暂存本，支持影子置顶常驻折叠小抄（不计待办、对 AI 隐身）及与 agy-memory 的可选零耦合联动。",
