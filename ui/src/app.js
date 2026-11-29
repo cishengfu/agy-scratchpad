@@ -1,0 +1,1323 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+
+const STATUS_TABS = [
+  { id: 'all', label: '全部' },
+  { id: 'pending', label: '待启动' },
+  { id: 'discussing', label: '讨论中' },
+  { id: 'done', label: '已转化' },
+  { id: 'archived', label: '已归档' },
+];
+
+const STATUS_LABELS = {
+  pending: '待启动',
+  discussing: '讨论中',
+  done: '已转化',
+  archived: '已归档',
+};
+
+const DEFAULT_TITLES = new Set(['新随笔', '未命名随笔']);
+
+const state = {
+  notes: [],
+  counts: { all: 0, pending: 0, discussing: 0, done: 0, archived: 0, shadow: 0 },
+  workspaces: [],
+  statusFilter: 'all',
+  query: '',
+  selectedId: '',
+  shadowExpanded: false,
+  previewMode: false,
+  confirmDeleteId: '',
+  loading: true,
+  saving: false,
+  saveHint: '',
+  error: '',
+  canSendMessage: false,
+  hydratedFromToolResult: false,
+  wsDropdownOpen: false,
+  wsDropdownShowAll: false,
+  contextMenu: null,
+  saveSeqById: {},
+  toast: '',
+  toastTimer: null,
+  saveTimer: null,
+  fallbackTimer: null,
+  pendingDraft: null,
+};
+
+const app = new App({ name: 'agy-scratchpad', version: '0.2.0' }, {});
+
+function escapeHtml(raw) {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatShortTime(raw) {
+  if (!raw) return '';
+  const s = String(raw).trim();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) {
+    return `${s.slice(5, 10)} ${s.slice(11, 16)}`;
+  }
+  return s.slice(0, 16);
+}
+
+function extractPayload(res) {
+  if (!res) return null;
+  if (res.structuredContent && typeof res.structuredContent === 'object') {
+    return res.structuredContent;
+  }
+  const text = res.content?.[0]?.text;
+  if (typeof text === 'string' && text.trim().startsWith('{')) {
+    try {
+      return JSON.parse(text);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function showToast(msg) {
+  state.toast = msg;
+  if (state.toastTimer) clearTimeout(state.toastTimer);
+  renderToast();
+  state.toastTimer = setTimeout(() => {
+    state.toast = '';
+    renderToast();
+  }, 2400);
+}
+
+function applyHostCtx(ctx) {
+  if (!ctx) return;
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme);
+    document.documentElement.setAttribute('data-theme', ctx.theme);
+  }
+  if (ctx.styles?.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
+}
+
+function matchesSearchQuery(note, tokens) {
+  if (tokens.length === 0) return true;
+  const hay = [note.title, note.body, note.workspace, ...(note.tags || [])].join('\n').toLowerCase();
+  for (const tok of tokens) {
+    if (!hay.includes(tok)) return false;
+  }
+  return true;
+}
+
+function getQueryTokens() {
+  const q = state.query.trim().toLowerCase();
+  return q ? q.split(/\s+/).filter(Boolean) : [];
+}
+
+function getFilteredRegularNotes() {
+  const tokens = getQueryTokens();
+  return state.notes.filter((n) => {
+    if (n.shadowPinned) return false;
+    if (state.statusFilter !== 'all' && n.status !== state.statusFilter) return false;
+    return matchesSearchQuery(n, tokens);
+  });
+}
+
+function getFilteredShadowNotes() {
+  const tokens = getQueryTokens();
+  return state.notes.filter((n) => Boolean(n.shadowPinned) && matchesSearchQuery(n, tokens));
+}
+
+function getSelectedNote() {
+  return state.notes.find((n) => n.id === state.selectedId) || null;
+}
+
+function getTitleInputValue(title) {
+  const clean = typeof title === 'string' ? title.trim() : '';
+  return !clean || DEFAULT_TITLES.has(clean) ? '' : title;
+}
+
+function collectWorkspaces() {
+  const wsSet = new Set();
+  for (const ws of state.workspaces) {
+    if (typeof ws === 'string' && ws.trim()) wsSet.add(ws.trim());
+  }
+  for (const note of state.notes) {
+    if (typeof note.workspace === 'string' && note.workspace.trim()) {
+      wsSet.add(note.workspace.trim());
+    }
+  }
+  return Array.from(wsSet).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+}
+
+function sortNotesInPlace() {
+  state.notes.sort((a, b) => {
+    if (Boolean(a.shadowPinned) !== Boolean(b.shadowPinned)) return a.shadowPinned ? 1 : -1;
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+    return String(b.updatedAt).localeCompare(String(a.updatedAt));
+  });
+}
+
+function parseTagsInput(raw) {
+  return String(raw ?? '')
+    .split(/[,，]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * 极轻量且转义安全的 Markdown 渲染器（零外部依赖）。
+ * @param {string} md
+ * @returns {string}
+ */
+function renderMarkdownSafe(md) {
+  const lines = String(md ?? '').replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let inCode = false;
+  let codeBuf = [];
+  let inList = false;
+
+  const closeList = () => {
+    if (inList) {
+      out.push('</ul>');
+      inList = false;
+    }
+  };
+
+  const inline = (text) => {
+    let s = escapeHtml(text);
+    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    return s;
+  };
+
+  for (const line of lines) {
+    if (line.trim().startsWith('```')) {
+      closeList();
+      if (!inCode) {
+        inCode = true;
+        codeBuf = [];
+      } else {
+        inCode = false;
+        out.push(`<pre><code>${escapeHtml(codeBuf.join('\n'))}</code></pre>`);
+      }
+      continue;
+    }
+    if (inCode) {
+      codeBuf.push(line);
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed) {
+      closeList();
+      continue;
+    }
+    if (/^---+$/.test(trimmed)) {
+      closeList();
+      out.push('<hr />');
+      continue;
+    }
+    const hMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
+    if (hMatch) {
+      closeList();
+      const lvl = hMatch[1].length;
+      out.push(`<h${lvl}>${inline(hMatch[2])}</h${lvl}>`);
+      continue;
+    }
+    if (trimmed.startsWith('> ')) {
+      closeList();
+      out.push(`<blockquote>${inline(trimmed.slice(2))}</blockquote>`);
+      continue;
+    }
+    const liMatch = trimmed.match(/^[-*]\s+(.+)$/);
+    if (liMatch) {
+      if (!inList) {
+        out.push('<ul>');
+        inList = true;
+      }
+      out.push(`<li>${inline(liMatch[1])}</li>`);
+      continue;
+    }
+    closeList();
+    out.push(`<p>${inline(trimmed)}</p>`);
+  }
+  closeList();
+  if (inCode) {
+    out.push(`<pre><code>${escapeHtml(codeBuf.join('\n'))}</code></pre>`);
+  }
+  return out.join('') || '<p style="color:var(--fg-3)">（暂无内容）</p>';
+}
+
+function applySnapshot(snap) {
+  if (!snap) return;
+  state.notes = Array.isArray(snap.notes) ? snap.notes : [];
+  state.counts = snap.counts || {
+    all: state.notes.filter((n) => !n.shadowPinned).length,
+    pending: 0,
+    discussing: 0,
+    done: 0,
+    archived: 0,
+    shadow: state.notes.filter((n) => n.shadowPinned).length,
+  };
+  state.workspaces = Array.isArray(snap.workspaces) ? snap.workspaces : [];
+  state.loading = false;
+  state.error = '';
+
+  const visibleRegular = getFilteredRegularNotes();
+  if (!state.selectedId || !state.notes.some((n) => n.id === state.selectedId)) {
+    state.selectedId = visibleRegular[0]?.id || state.notes[0]?.id || '';
+  }
+  const selected = getSelectedNote();
+  if (selected?.shadowPinned) {
+    state.shadowExpanded = true;
+  }
+}
+
+function notifyPrunedLinked(prunedLinked) {
+  if (Array.isArray(prunedLinked) && prunedLinked.length > 0) {
+    showToast(`已同步清理 ${prunedLinked.length} 条哈基秘书已遗忘的关联随笔`);
+  }
+}
+
+async function fetchList(showLoading = false, retryLeft = 1) {
+  if (showLoading) {
+    state.loading = true;
+    state.error = '';
+    renderAll();
+  }
+  try {
+    const res = await app.callServerTool({
+      name: 'scratchpad_ui_list',
+      arguments: {},
+    });
+    const payload = extractPayload(res);
+    if (payload) {
+      applySnapshot(payload);
+      notifyPrunedLinked(payload.prunedLinked);
+    } else {
+      state.loading = false;
+    }
+  } catch (err) {
+    if (retryLeft > 0) {
+      setTimeout(() => {
+        fetchList(false, retryLeft - 1);
+      }, 500);
+      return;
+    }
+    state.loading = false;
+    state.error = err?.message || '读取随笔列表失败';
+  }
+  renderAll();
+}
+
+async function saveDraftNow(draft, opts = {}) {
+  if (!draft) return;
+  const { selectAfterSave = false } = opts;
+  const seq = (state.saveSeqById[draft.id] || 0) + 1;
+  state.saveSeqById[draft.id] = seq;
+  state.saving = true;
+  updateSaveHint('保存中...');
+  try {
+    const res = await app.callServerTool({
+      name: 'scratchpad_ui_save',
+      arguments: draft,
+    });
+    const payload = extractPayload(res);
+    if (payload?.note) {
+      const saved = payload.note;
+      const isLatest = state.saveSeqById[draft.id] === seq;
+      const idx = state.notes.findIndex((n) => n.id === saved.id);
+      if (idx >= 0) {
+        if (isLatest) {
+          // 原地更新，避免事件闭包或渲染持有旧引用脱节
+          Object.assign(state.notes[idx], saved);
+        } else {
+          state.notes[idx].updatedAt = saved.updatedAt;
+        }
+      } else {
+        state.notes.unshift(saved);
+      }
+      sortNotesInPlace();
+      if (payload.counts) state.counts = payload.counts;
+      if (payload.workspaces) state.workspaces = payload.workspaces;
+      if (selectAfterSave) {
+        state.selectedId = saved.id;
+      }
+      if (isLatest) {
+        state.saving = false;
+        updateSaveHint(`已自动保存 ${formatShortTime(saved.updatedAt)}`);
+      }
+      renderTopbarSub();
+      renderStatusTabs();
+      renderNoteList();
+    }
+  } catch (err) {
+    state.saving = false;
+    updateSaveHint('保存失败');
+    showToast(err?.message || '保存失败');
+  }
+}
+
+function scheduleSave(immediate = false) {
+  const note = getSelectedNote();
+  if (!note) return;
+  const titleEl = document.getElementById('note-title');
+  const wsEl = document.getElementById('note-workspace');
+  const tagsEl = document.getElementById('note-tags');
+  const bodyEl = document.getElementById('note-body');
+  const statusEl = document.getElementById('note-status');
+
+  const rawTitle = titleEl ? titleEl.value.trim() : note.title;
+  const draft = {
+    id: note.id,
+    title: rawTitle || '新随笔',
+    workspace: wsEl ? wsEl.value.trim() : note.workspace,
+    tags: tagsEl ? parseTagsInput(tagsEl.value) : note.tags,
+    body: bodyEl ? bodyEl.value : note.body,
+    status: statusEl ? statusEl.value : note.status,
+    pinned: Boolean(note.pinned),
+    shadowPinned: Boolean(note.shadowPinned),
+    linkedMemoryId: note.linkedMemoryId || '',
+    source: note.source,
+  };
+
+  // 本地先同步，避免切换/预览时数据滞后，同时实时刷新左侧卡片展示
+  Object.assign(note, draft);
+  state.pendingDraft = draft;
+  updateSaveHint('待保存...');
+  renderNoteList();
+
+  if (state.saveTimer) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
+
+  if (immediate) {
+    const toSave = state.pendingDraft;
+    state.pendingDraft = null;
+    return saveDraftNow(toSave);
+  }
+
+  state.saveTimer = setTimeout(() => {
+    state.saveTimer = null;
+    const toSave = state.pendingDraft;
+    state.pendingDraft = null;
+    if (toSave) saveDraftNow(toSave);
+  }, 400);
+}
+
+async function flushPendingSave() {
+  if (state.saveTimer) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
+  if (state.pendingDraft) {
+    const toSave = state.pendingDraft;
+    state.pendingDraft = null;
+    await saveDraftNow(toSave);
+  }
+}
+
+async function preparePinToggle(id) {
+  closeContextMenu();
+  if (state.pendingDraft && state.pendingDraft.id === id) {
+    if (state.saveTimer) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
+    }
+    state.pendingDraft = null;
+  } else {
+    await flushPendingSave();
+  }
+  return state.notes.find((n) => n.id === id) || null;
+}
+
+function buildPinSaveDraft(target) {
+  return {
+    id: target.id,
+    title: target.title || '新随笔',
+    workspace: target.workspace || '',
+    tags: Array.isArray(target.tags) ? target.tags : [],
+    body: target.body || '',
+    status: target.status || 'pending',
+    pinned: Boolean(target.pinned),
+    shadowPinned: Boolean(target.shadowPinned),
+    linkedMemoryId: target.linkedMemoryId || '',
+    source: target.source || 'user',
+  };
+}
+
+async function unlinkMemoryFromNote(id) {
+  const target = await preparePinToggle(id);
+  if (!target || !target.linkedMemoryId) return;
+  target.linkedMemoryId = '';
+  renderNoteList();
+  if (id === state.selectedId) {
+    renderEditor();
+  }
+  await saveDraftNow(buildPinSaveDraft(target), { selectAfterSave: false });
+  showToast('已解除与哈基秘书记忆的关联');
+}
+
+async function togglePinNote(id) {
+  const target = await preparePinToggle(id);
+  if (!target) return;
+  target.pinned = !target.pinned;
+  if (target.pinned) {
+    target.shadowPinned = false;
+  }
+  sortNotesInPlace();
+  renderNoteList();
+  if (id === state.selectedId) {
+    renderEditor();
+  }
+  await saveDraftNow(buildPinSaveDraft(target), { selectAfterSave: false });
+}
+
+async function toggleShadowPinNote(id) {
+  const target = await preparePinToggle(id);
+  if (!target) return;
+  target.shadowPinned = !target.shadowPinned;
+  if (target.shadowPinned) {
+    target.pinned = false;
+  }
+  sortNotesInPlace();
+  renderNoteList();
+  if (id === state.selectedId) {
+    renderEditor();
+  }
+  await saveDraftNow(buildPinSaveDraft(target), { selectAfterSave: false });
+  showToast(
+    target.shadowPinned
+      ? '已设为影子置顶（收纳至顶部折叠区 · 不计待办 · 对 AI 隐身）'
+      : `已取消影子置顶，恢复至「${STATUS_LABELS[target.status] || '待启动'}」`
+  );
+}
+
+async function handleCreateNote() {
+  await flushPendingSave();
+  try {
+    const res = await app.callServerTool({
+      name: 'scratchpad_ui_save',
+      arguments: {
+        title: '新随笔',
+        body: '',
+        status: state.statusFilter !== 'all' && state.statusFilter !== 'done' && state.statusFilter !== 'archived'
+          ? state.statusFilter
+          : 'pending',
+        source: 'user',
+      },
+    });
+    const payload = extractPayload(res);
+    if (payload?.note) {
+      state.notes.unshift(payload.note);
+      sortNotesInPlace();
+      if (payload.counts) state.counts = payload.counts;
+      if (payload.workspaces) state.workspaces = payload.workspaces;
+      state.selectedId = payload.note.id;
+      state.previewMode = false;
+      state.confirmDeleteId = '';
+      state.wsDropdownOpen = false;
+      closeContextMenu();
+      if (state.statusFilter === 'done' || state.statusFilter === 'archived') {
+        state.statusFilter = 'all';
+      }
+      renderAll();
+      const titleInput = document.getElementById('note-title');
+      if (titleInput) {
+        titleInput.focus();
+        titleInput.select();
+      }
+    }
+  } catch (err) {
+    showToast(err?.message || '新建随笔失败');
+  }
+}
+
+async function handleDeleteNote(id) {
+  if (state.confirmDeleteId !== id) {
+    state.confirmDeleteId = id;
+    renderEditor();
+    return;
+  }
+  if (state.saveTimer) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
+  state.pendingDraft = null;
+  state.confirmDeleteId = '';
+  try {
+    const res = await app.callServerTool({
+      name: 'scratchpad_ui_delete',
+      arguments: { id },
+    });
+    const payload = extractPayload(res);
+    state.notes = state.notes.filter((n) => n.id !== id);
+    if (payload?.counts) state.counts = payload.counts;
+    const visible = getFilteredRegularNotes();
+    state.selectedId = visible[0]?.id || state.notes[0]?.id || '';
+    showToast('已删除随笔');
+    renderAll();
+  } catch (err) {
+    showToast(err?.message || '删除失败');
+  }
+}
+
+async function copyNoteMarkdown(note) {
+  const lines = [`# ${note.title || '未命名随笔'}`];
+  const meta = [];
+  if (note.workspace) meta.push(`项目：${note.workspace}`);
+  if (note.tags?.length) meta.push(`标签：${note.tags.map((t) => `#${t}`).join(' ')}`);
+  if (meta.length) lines.push(`> ${meta.join(' ｜ ')}`);
+  if (note.body) lines.push(note.body);
+  const text = lines.join('\n\n') + '\n';
+
+  let copied = false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    }
+  } catch {
+    copied = false;
+  }
+
+  if (!copied) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      copied = document.execCommand('copy');
+    } catch {
+      copied = false;
+    }
+    document.body.removeChild(ta);
+  }
+  showToast(copied ? '已复制 Markdown 到剪贴板' : '复制受限，请手动全选正文复制');
+}
+
+async function sendToConversation(note) {
+  if (!state.canSendMessage) return;
+  await flushPendingSave();
+  const msg = `我们接着推进这条灵感随笔（${note.id}）：\n\n标题：${note.title}\n${note.body || '（暂无补充正文）'}`;
+  try {
+    await app.sendMessage({
+      role: 'user',
+      content: [{ type: 'text', text: msg }],
+    });
+    showToast('已发送到当前对话');
+  } catch (err) {
+    showToast(err?.message || '发送失败');
+  }
+}
+
+function mountShell() {
+  const root = document.getElementById('app');
+  root.innerHTML = `
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-title">灵感随笔</span>
+          <span class="brand-sub" id="brand-sub">加载中...</span>
+        </div>
+        <div class="top-actions">
+          <button type="button" class="btn" id="btn-refresh">刷新</button>
+          <button type="button" class="btn btn-primary" id="btn-new">+ 新建随笔</button>
+        </div>
+      </header>
+      <div class="workspace-grid">
+        <aside class="sidebar">
+          <div class="sidebar-controls">
+            <input type="search" id="search-input" class="search-input" placeholder="搜索标题、正文、项目或标签..." />
+            <div class="status-tabs" id="status-tabs"></div>
+          </div>
+          <div class="note-list" id="note-list"></div>
+        </aside>
+        <main class="editor-pane" id="editor-pane"></main>
+      </div>
+    </div>
+    <div id="context-menu-root"></div>
+    <div id="toast-root"></div>
+  `;
+
+  document.getElementById('btn-new').addEventListener('click', handleCreateNote);
+  document.getElementById('btn-refresh').addEventListener('click', async () => {
+    await flushPendingSave();
+    fetchList(true);
+  });
+  document.getElementById('search-input').addEventListener('input', (e) => {
+    state.query = e.target.value;
+    renderNoteList();
+  });
+
+  document.getElementById('note-list').addEventListener('scroll', () => {
+    if (state.contextMenu) closeContextMenu();
+  });
+
+  document.addEventListener('click', (e) => {
+    if (state.contextMenu && !e.target.closest('.context-menu')) {
+      closeContextMenu();
+    }
+    if (state.wsDropdownOpen && !e.target.closest('#workspace-picker')) {
+      state.wsDropdownOpen = false;
+      renderWorkspaceDropdown();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (state.contextMenu) closeContextMenu();
+      if (state.wsDropdownOpen) {
+        state.wsDropdownOpen = false;
+        renderWorkspaceDropdown();
+      }
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    if (state.contextMenu) closeContextMenu();
+  });
+}
+
+function updateSaveHint(text) {
+  state.saveHint = text;
+  const el = document.getElementById('save-hint');
+  if (el) el.textContent = text;
+}
+
+function renderTopbarSub() {
+  const el = document.getElementById('brand-sub');
+  if (!el) return;
+  const shadowPart = state.counts.shadow > 0 ? ` · 影子 ${state.counts.shadow} 条` : '';
+  el.textContent = `共 ${state.counts.all || 0} 条 · 待启动 ${state.counts.pending || 0} 条${shadowPart}`;
+}
+
+function renderStatusTabs() {
+  const el = document.getElementById('status-tabs');
+  if (!el) return;
+  el.innerHTML = STATUS_TABS.map((t) => {
+    const active = state.statusFilter === t.id ? 'active' : '';
+    const count = state.counts[t.id] ?? 0;
+    return `<button type="button" class="status-tab ${active}" data-status="${t.id}">${t.label} ${count}</button>`;
+  }).join('');
+
+  el.querySelectorAll('.status-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.statusFilter = btn.dataset.status || 'all';
+      renderStatusTabs();
+      renderNoteList();
+    });
+  });
+}
+
+function buildNoteCardHtml(n, isShadowCard = false) {
+  const active = n.id === state.selectedId ? 'active' : '';
+  const pinnedClass = isShadowCard ? 'is-shadow' : (n.pinned ? 'is-pinned' : '');
+  const preview = (n.body || '').replace(/\s+/g, ' ').trim() || '（空白随笔）';
+  const wsBadge = n.workspace ? `<span class="badge badge-ws">${escapeHtml(n.workspace)}</span>` : '';
+  const linkBadge = n.linkedMemoryId
+    ? `<span class="badge badge-link" title="已与哈基秘书记忆 ${escapeHtml(n.linkedMemoryId)} 联动（哈基秘书遗忘后将自动同步删除）">🔗 哈基秘书</span>`
+    : '';
+  const sourceBadge = n.source === 'ai' ? '<span>AI整理</span>' : '<span>手写</span>';
+
+  const headRight = isShadowCard
+    ? ''
+    : `<span class="badge badge-${escapeHtml(n.status)}">${escapeHtml(STATUS_LABELS[n.status] || n.status)}</span>`;
+
+  const actionBtn = isShadowCard
+    ? `<button type="button" class="card-pin-btn shadow-pinned" data-shadow-id="${escapeHtml(n.id)}" title="影子置顶中（常驻小抄 · 不计待办 · 对 AI 隐身），点击取消影子置顶" aria-label="取消影子置顶">👻</button>`
+    : `<button type="button" class="card-pin-btn ${n.pinned ? 'pinned' : ''}" data-pin-id="${escapeHtml(n.id)}" title="${n.pinned ? '取消置顶' : '置顶此随笔'}" aria-label="${n.pinned ? '取消置顶' : '置顶此随笔'}">📌</button>`;
+
+  return `
+    <div class="note-card ${active} ${pinnedClass}" role="button" tabindex="0" data-id="${escapeHtml(n.id)}">
+      <div class="note-card-head">
+        <span class="note-card-title">${escapeHtml(n.title || '新随笔')}</span>
+        ${headRight}
+      </div>
+      <div class="note-card-preview">${escapeHtml(preview)}</div>
+      <div class="note-card-meta">
+        <div class="note-card-meta-left">
+          ${wsBadge}
+          ${linkBadge}
+          ${sourceBadge}
+          <span>${escapeHtml(formatShortTime(n.updatedAt))}</span>
+        </div>
+        ${actionBtn}
+      </div>
+    </div>
+  `;
+}
+
+function renderNoteList() {
+  const el = document.getElementById('note-list');
+  if (!el) return;
+
+  if (state.loading) {
+    el.innerHTML = '<div class="empty-state">加载随笔中...</div>';
+    return;
+  }
+
+  const allShadows = state.notes.filter((n) => Boolean(n.shadowPinned));
+  const visibleShadows = getFilteredShadowNotes();
+  const visibleRegular = getFilteredRegularNotes();
+  const hasQuery = Boolean(state.query.trim());
+
+  const showShadowDrawer = allShadows.length > 0 && (!hasQuery || visibleShadows.length > 0);
+  const isShadowExpanded = state.shadowExpanded || (hasQuery && visibleShadows.length > 0);
+
+  if (!showShadowDrawer && visibleRegular.length === 0) {
+    el.innerHTML = '<div class="empty-state">暂无匹配随笔<br/>点击右上角「+ 新建随笔」或直接在对话中让我帮你总结记入。</div>';
+    return;
+  }
+
+  const parts = [];
+  if (showShadowDrawer) {
+    const countText = hasQuery ? `${visibleShadows.length}/${allShadows.length}` : `${allShadows.length}`;
+    const shadowCardsHtml = isShadowExpanded
+      ? `<div class="shadow-drawer-list">${visibleShadows.map((n) => buildNoteCardHtml(n, true)).join('')}</div>`
+      : '';
+    parts.push(`
+      <section class="shadow-drawer ${isShadowExpanded ? 'expanded' : ''}" aria-label="影子置顶常驻小抄">
+        <button
+          type="button"
+          class="shadow-drawer-header"
+          id="btn-shadow-toggle"
+          aria-expanded="${isShadowExpanded ? 'true' : 'false'}"
+          title="影子置顶：跨状态常驻的个人小抄，不计入待办计数，且 AI 列表检索默认跳过以省 token"
+        >
+          <span class="shadow-drawer-left">
+            <span class="shadow-arrow">${isShadowExpanded ? '▾' : '▸'}</span>
+            <span>👻</span>
+            <span>影子置顶</span>
+            <span class="shadow-count">${countText}</span>
+          </span>
+          <span class="shadow-hint-tag">常驻小抄</span>
+        </button>
+        ${shadowCardsHtml}
+      </section>
+    `);
+  }
+
+  if (visibleRegular.length > 0) {
+    parts.push(visibleRegular.map((n) => buildNoteCardHtml(n, false)).join(''));
+  } else {
+    const emptyText = hasQuery || state.statusFilter !== 'all'
+      ? '当前筛选下暂无常规随笔'
+      : '暂无常规随笔，可点击右上角「+ 新建随笔」';
+    parts.push(`<div class="empty-state empty-state-compact">${emptyText}</div>`);
+  }
+
+  el.innerHTML = parts.join('');
+
+  const shadowToggleBtn = document.getElementById('btn-shadow-toggle');
+  if (shadowToggleBtn) {
+    shadowToggleBtn.addEventListener('click', () => {
+      state.shadowExpanded = !isShadowExpanded;
+      renderNoteList();
+    });
+  }
+
+  async function selectCard(nextId) {
+    if (!nextId || nextId === state.selectedId) return;
+    await flushPendingSave();
+    state.selectedId = nextId;
+    state.confirmDeleteId = '';
+    state.wsDropdownOpen = false;
+    renderNoteList();
+    renderEditor();
+  }
+
+  el.querySelectorAll('.note-card').forEach((card) => {
+    card.addEventListener('click', (e) => {
+      if (e.target.closest('.card-pin-btn')) return;
+      selectCard(card.dataset.id || '');
+    });
+
+    card.addEventListener('keydown', (e) => {
+      if (e.target !== card) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        selectCard(card.dataset.id || '');
+      }
+    });
+
+    card.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      state.contextMenu = {
+        noteId: card.dataset.id || '',
+        x: e.clientX,
+        y: e.clientY,
+      };
+      renderContextMenu();
+    });
+  });
+
+  el.querySelectorAll('.card-pin-btn[data-pin-id]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const pinId = btn.dataset.pinId || '';
+      if (pinId) togglePinNote(pinId);
+    });
+  });
+
+  el.querySelectorAll('.card-pin-btn[data-shadow-id]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const shadowId = btn.dataset.shadowId || '';
+      if (shadowId) toggleShadowPinNote(shadowId);
+    });
+  });
+}
+
+function closeContextMenu() {
+  if (!state.contextMenu) return;
+  state.contextMenu = null;
+  renderContextMenu();
+}
+
+function renderContextMenu() {
+  const root = document.getElementById('context-menu-root');
+  if (!root) return;
+  if (!state.contextMenu) {
+    root.innerHTML = '';
+    return;
+  }
+
+  const target = state.notes.find((n) => n.id === state.contextMenu.noteId);
+  if (!target) {
+    state.contextMenu = null;
+    root.innerHTML = '';
+    return;
+  }
+
+  const isCurrentAndPreview = target.id === state.selectedId && state.previewMode;
+  const pinLabel = target.shadowPinned
+    ? '改为普通置顶'
+    : (target.pinned ? '取消置顶' : '置顶随笔');
+  const shadowTitle = target.shadowPinned ? '取消影子置顶' : '设为影子置顶';
+  const shadowDesc = target.shadowPinned
+    ? '恢复至常规列表与原状态计数'
+    : '常驻折叠小抄 · 不计待办 · 对 AI 隐身';
+
+  root.innerHTML = `
+    <div class="context-menu" id="note-context-menu" role="menu" style="left:${state.contextMenu.x}px;top:${state.contextMenu.y}px;">
+      <button type="button" class="context-menu-item" role="menuitem" data-action="pin">
+        <span>📌</span>
+        <span>${pinLabel}</span>
+      </button>
+      <button type="button" class="context-menu-item context-menu-item-stacked" role="menuitem" data-action="shadow-pin">
+        <span>👻</span>
+        <span class="context-menu-text">
+          <span>${shadowTitle}</span>
+          <span class="context-menu-desc">${shadowDesc}</span>
+        </span>
+      </button>
+      <button type="button" class="context-menu-item" role="menuitem" data-action="preview">
+        <span>👁</span>
+        <span>${isCurrentAndPreview ? '返回编辑' : 'Markdown 预览'}</span>
+      </button>
+      <button type="button" class="context-menu-item" role="menuitem" data-action="copy">
+        <span>📋</span>
+        <span>复制 Markdown</span>
+      </button>
+    </div>
+  `;
+
+  const menuEl = document.getElementById('note-context-menu');
+  if (menuEl) {
+    const rect = menuEl.getBoundingClientRect();
+    const maxX = Math.max(8, window.innerWidth - rect.width - 8);
+    const maxY = Math.max(8, window.innerHeight - rect.height - 8);
+    const left = Math.min(Math.max(8, state.contextMenu.x), maxX);
+    const top = Math.min(Math.max(8, state.contextMenu.y), maxY);
+    menuEl.style.left = `${left}px`;
+    menuEl.style.top = `${top}px`;
+
+    menuEl.querySelectorAll('.context-menu-item').forEach((item) => {
+      item.addEventListener('click', async () => {
+        const action = item.dataset.action;
+        const targetId = target.id;
+        closeContextMenu();
+        if (action === 'pin') {
+          await togglePinNote(targetId);
+        } else if (action === 'shadow-pin') {
+          await toggleShadowPinNote(targetId);
+        } else if (action === 'preview') {
+          if (targetId !== state.selectedId) {
+            await flushPendingSave();
+            state.selectedId = targetId;
+            state.confirmDeleteId = '';
+            state.wsDropdownOpen = false;
+            state.previewMode = true;
+          } else {
+            await flushPendingSave();
+            state.previewMode = !state.previewMode;
+          }
+          renderNoteList();
+          renderEditor();
+        } else if (action === 'copy') {
+          if (targetId === state.selectedId) {
+            await flushPendingSave();
+          }
+          const latest = state.notes.find((n) => n.id === targetId);
+          if (latest) copyNoteMarkdown(latest);
+        }
+      });
+    });
+  }
+}
+
+function renderWorkspaceDropdown() {
+  const dropdown = document.getElementById('workspace-dropdown');
+  const wsInput = document.getElementById('note-workspace');
+  if (!dropdown || !wsInput) return;
+
+  if (!state.wsDropdownOpen) {
+    dropdown.hidden = true;
+    dropdown.innerHTML = '';
+    return;
+  }
+
+  const allWorkspaces = collectWorkspaces();
+  const rawVal = wsInput.value.trim();
+  const q = rawVal.toLowerCase();
+  const filtered = state.wsDropdownShowAll || !q
+    ? allWorkspaces
+    : allWorkspaces.filter((w) => w.toLowerCase().includes(q));
+
+  const exactMatch = rawVal && allWorkspaces.some((w) => w.toLowerCase() === q);
+  const itemsHtml = [];
+
+  if (rawVal && !exactMatch) {
+    itemsHtml.push(
+      `<button type="button" class="workspace-option" data-ws="${escapeHtml(rawVal)}"><span>使用项目 “${escapeHtml(rawVal)}”</span></button>`
+    );
+  }
+
+  for (const ws of filtered) {
+    const isCurrent = ws === rawVal;
+    itemsHtml.push(
+      `<button type="button" class="workspace-option ${isCurrent ? 'active' : ''}" data-ws="${escapeHtml(ws)}"><span>${escapeHtml(ws)}</span>${isCurrent ? '<span>✓</span>' : ''}</button>`
+    );
+  }
+
+  if (rawVal) {
+    itemsHtml.push(
+      `<button type="button" class="workspace-option workspace-option-clear" data-ws=""><span>清除所属项目（留空）</span></button>`
+    );
+  }
+
+  if (itemsHtml.length === 0) {
+    dropdown.innerHTML = '<div class="workspace-empty">暂无可选项目，直接输入即可新增</div>';
+  } else {
+    dropdown.innerHTML = itemsHtml.join('');
+    dropdown.querySelectorAll('.workspace-option').forEach((opt) => {
+      opt.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        wsInput.value = opt.dataset.ws || '';
+        state.wsDropdownOpen = false;
+        state.wsDropdownShowAll = false;
+        renderWorkspaceDropdown();
+        scheduleSave(true);
+      });
+    });
+  }
+
+  dropdown.hidden = false;
+}
+
+function renderEditor() {
+  const el = document.getElementById('editor-pane');
+  if (!el) return;
+
+  if (state.error) {
+    el.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-title">加载异常</div>
+        <div>${escapeHtml(state.error)}</div>
+        <div style="margin-top:12px;">
+          <button type="button" class="btn btn-primary" id="btn-retry-load">重新加载</button>
+        </div>
+      </div>
+    `;
+    const retryBtn = document.getElementById('btn-retry-load');
+    if (retryBtn) {
+      retryBtn.addEventListener('click', () => fetchList(true, 0));
+    }
+    return;
+  }
+
+  const note = getSelectedNote();
+  if (!note) {
+    el.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-title">还没有灵感随笔</div>
+        <div>点击右上角「+ 新建随笔」，或者在对话中说一句“帮我总结记进灵感随笔”，暂时做不了的想法就不会丢啦。</div>
+      </div>
+    `;
+    return;
+  }
+
+  const isConfirming = state.confirmDeleteId === note.id;
+  const sendBtn = state.canSendMessage
+    ? '<button type="button" class="btn" id="btn-send">发到当前对话</button>'
+    : '';
+  const linkPillHtml = note.linkedMemoryId
+    ? `
+        <span class="link-pill" title="已绑定哈基秘书记忆 ${escapeHtml(note.linkedMemoryId)}：推进时可互相印证，哈基秘书遗忘后将自动同步删除本条">
+          <span>🔗 ${escapeHtml(note.linkedMemoryId)}</span>
+          <button type="button" class="link-unlink-btn" id="btn-unlink-memory" title="仅解除与哈基秘书的关联（保留本条随笔）" aria-label="解除记忆关联">×</button>
+        </span>
+      `
+    : '';
+  const statusControlHtml = note.shadowPinned
+    ? `
+        <span class="shadow-pill" title="影子置顶：跨状态常驻折叠小抄，不计入待办进度，且 AI 列表检索默认跳过">👻 影子置顶 · 不计待办 · AI 隐身</span>
+        <button type="button" class="btn" id="btn-unshadow" title="取消影子置顶并恢复原状态">取消影子置顶</button>
+      `
+    : `
+        <select id="note-status" class="select-sm" aria-label="随笔状态">
+          <option value="pending" ${note.status === 'pending' ? 'selected' : ''}>待启动</option>
+          <option value="discussing" ${note.status === 'discussing' ? 'selected' : ''}>讨论中</option>
+          <option value="done" ${note.status === 'done' ? 'selected' : ''}>已转化</option>
+          <option value="archived" ${note.status === 'archived' ? 'selected' : ''}>已归档</option>
+        </select>
+      `;
+
+  el.innerHTML = `
+    <div class="editor-toolbar">
+      <div class="toolbar-group">
+        ${statusControlHtml}
+        ${linkPillHtml}
+        <button type="button" class="btn ${state.previewMode ? 'btn-active' : ''}" id="btn-preview">${state.previewMode ? '返回编辑' : 'Markdown 预览'}</button>
+        <button type="button" class="btn" id="btn-copy">复制 Markdown</button>
+        ${sendBtn}
+      </div>
+      <div class="toolbar-group">
+        <span class="save-hint" id="save-hint">${escapeHtml(state.saveHint || `更新于 ${formatShortTime(note.updatedAt)}`)}</span>
+        <button type="button" class="btn ${isConfirming ? 'btn-danger-solid' : 'btn-danger'}" id="btn-delete">${isConfirming ? '确认删除?' : '删除'}</button>
+      </div>
+    </div>
+    <div class="editor-header">
+      <input type="text" id="note-title" class="title-input" value="${escapeHtml(getTitleInputValue(note.title))}" placeholder="输入随笔标题（未填时左侧显示“新随笔”）..." />
+      <div class="meta-row">
+        <div class="workspace-picker" id="workspace-picker">
+          <input type="text" id="note-workspace" class="meta-input" autocomplete="off" value="${escapeHtml(note.workspace || '')}" placeholder="所属项目（点击选择或手输）" />
+          <button type="button" class="workspace-toggle-btn" id="btn-workspace-toggle" title="展开可选项目" aria-label="展开可选项目">▾</button>
+          <div class="workspace-dropdown" id="workspace-dropdown" hidden></div>
+        </div>
+        <input type="text" id="note-tags" class="meta-input" value="${escapeHtml((note.tags || []).join(', '))}" placeholder="标签，用逗号分隔（可选）" />
+      </div>
+    </div>
+    <div class="editor-body-wrap">
+      ${
+        state.previewMode
+          ? `<div class="md-preview">${renderMarkdownSafe(note.body)}</div>`
+          : `<textarea id="note-body" class="body-textarea" placeholder="写下想法、延后原因、待确认问题或参考线索（支持 Markdown，输入自动实时保存）...">${escapeHtml(note.body || '')}</textarea>`
+      }
+    </div>
+  `;
+
+  const statusSelectEl = document.getElementById('note-status');
+  if (statusSelectEl) {
+    statusSelectEl.addEventListener('change', (e) => {
+      const current = getSelectedNote();
+      if (!current) return;
+      current.status = e.target.value;
+      renderNoteList();
+      scheduleSave(true);
+    });
+  }
+
+  const unshadowBtn = document.getElementById('btn-unshadow');
+  if (unshadowBtn) {
+    unshadowBtn.addEventListener('click', () => {
+      const current = getSelectedNote();
+      if (current) toggleShadowPinNote(current.id);
+    });
+  }
+
+  const unlinkBtn = document.getElementById('btn-unlink-memory');
+  if (unlinkBtn) {
+    unlinkBtn.addEventListener('click', () => {
+      const current = getSelectedNote();
+      if (current) unlinkMemoryFromNote(current.id);
+    });
+  }
+
+  document.getElementById('btn-preview').addEventListener('click', async () => {
+    await flushPendingSave();
+    state.previewMode = !state.previewMode;
+    renderEditor();
+  });
+
+  document.getElementById('btn-copy').addEventListener('click', async () => {
+    await flushPendingSave();
+    const current = getSelectedNote();
+    if (current) copyNoteMarkdown(current);
+  });
+
+  const sendEl = document.getElementById('btn-send');
+  if (sendEl) {
+    sendEl.addEventListener('click', () => {
+      const current = getSelectedNote();
+      if (current) sendToConversation(current);
+    });
+  }
+
+  document.getElementById('btn-delete').addEventListener('click', () => {
+    const current = getSelectedNote();
+    if (current) handleDeleteNote(current.id);
+  });
+
+  const wsInput = document.getElementById('note-workspace');
+  const wsToggleBtn = document.getElementById('btn-workspace-toggle');
+  if (wsInput && wsToggleBtn) {
+    wsInput.addEventListener('focus', () => {
+      state.wsDropdownOpen = true;
+      state.wsDropdownShowAll = true;
+      renderWorkspaceDropdown();
+    });
+    wsInput.addEventListener('click', () => {
+      state.wsDropdownOpen = true;
+      state.wsDropdownShowAll = true;
+      renderWorkspaceDropdown();
+    });
+    wsInput.addEventListener('input', () => {
+      state.wsDropdownOpen = true;
+      state.wsDropdownShowAll = false;
+      renderWorkspaceDropdown();
+      scheduleSave(false);
+    });
+    wsInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.wsDropdownOpen) {
+        state.wsDropdownOpen = false;
+        renderWorkspaceDropdown();
+      }
+    });
+    wsInput.addEventListener('blur', () => {
+      flushPendingSave();
+    });
+
+    wsToggleBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+    });
+    wsToggleBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.wsDropdownOpen = !state.wsDropdownOpen;
+      state.wsDropdownShowAll = true;
+      renderWorkspaceDropdown();
+      if (state.wsDropdownOpen) wsInput.focus();
+    });
+  }
+
+  for (const fieldId of ['note-title', 'note-tags', 'note-body']) {
+    const inputEl = document.getElementById(fieldId);
+    if (!inputEl) continue;
+    inputEl.addEventListener('input', () => scheduleSave(false));
+    inputEl.addEventListener('blur', () => flushPendingSave());
+  }
+}
+
+function renderToast() {
+  const el = document.getElementById('toast-root');
+  if (!el) return;
+  el.innerHTML = state.toast ? `<div class="toast">${escapeHtml(state.toast)}</div>` : '';
+}
+
+function renderAll() {
+  renderTopbarSub();
+  renderStatusTabs();
+  renderNoteList();
+  renderEditor();
+  renderToast();
+}
+
+async function bootstrap() {
+  mountShell();
+  renderAll();
+
+  // 按 MCP Apps 规范：先绑定事件处理器，再 connect()
+  app.ontoolinput = ({ arguments: args }) => {
+    if (!args || typeof args !== 'object') return;
+    if (args.status && STATUS_TABS.some((t) => t.id === args.status)) {
+      state.statusFilter = args.status;
+    }
+    if (typeof args.query === 'string') {
+      state.query = args.query.trim();
+      const searchEl = document.getElementById('search-input');
+      if (searchEl) searchEl.value = state.query;
+    }
+    if (typeof args.noteId === 'string' && args.noteId.trim()) {
+      state.selectedId = args.noteId.trim();
+    }
+    renderAll();
+  };
+
+  app.ontoolresult = (result) => {
+    const payload = extractPayload(result);
+    if (!payload) return;
+    if (state.fallbackTimer) {
+      clearTimeout(state.fallbackTimer);
+      state.fallbackTimer = null;
+    }
+    if (payload.initialStatus && STATUS_TABS.some((t) => t.id === payload.initialStatus)) {
+      state.statusFilter = payload.initialStatus;
+    }
+    if (typeof payload.initialQuery === 'string') {
+      state.query = payload.initialQuery;
+      const searchEl = document.getElementById('search-input');
+      if (searchEl) searchEl.value = state.query;
+    }
+    if (typeof payload.initialNoteId === 'string' && payload.initialNoteId) {
+      state.selectedId = payload.initialNoteId;
+    }
+    if (payload.initialSnapshot) {
+      state.hydratedFromToolResult = true;
+      applySnapshot(payload.initialSnapshot);
+      renderAll();
+      notifyPrunedLinked(payload.prunedLinked);
+      return;
+    }
+    fetchList(false);
+  };
+
+  app.ontoolcancelled = ({ reason }) => {
+    state.loading = false;
+    showToast(reason ? `已取消：${reason}` : '操作已取消');
+    renderAll();
+  };
+
+  app.onhostcontextchanged = (ctx) => {
+    applyHostCtx(ctx);
+  };
+
+  try {
+    await app.connect();
+    applyHostCtx(app.getHostContext());
+    const caps = app.getHostCapabilities();
+    state.canSendMessage = Boolean(caps?.message);
+    if (!state.hydratedFromToolResult) {
+      state.fallbackTimer = setTimeout(() => {
+        state.fallbackTimer = null;
+        if (!state.hydratedFromToolResult) {
+          fetchList(false, 1);
+        }
+      }, 300);
+    }
+  } catch (err) {
+    state.loading = false;
+    state.error = err?.message || '连接 Antigravity 宿主失败，请重试';
+    renderAll();
+  }
+}
+
+bootstrap();

@@ -1,0 +1,27 @@
+{
+  "name": "agy-scratchpad",
+  "version": "0.2.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "灵感随笔（AGY Scratchpad）：Antigravity 轻量侧边栏灵感与延后待办暂存本，支持影子置顶与 agy-memory 可选联动",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cishengfu/agy-scratchpad.git"
+  },
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "mcp-apps",
+    "scratchpad",
+    "notes"
+  ],
+  "scripts": {
+    "test": "node --test test/all.test.mjs",
+    "build:ui": "node scripts/build-ui.mjs",
+    "install:plugin": "node scripts/install.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "esbuild": "^0.28.2"
+  }
+}

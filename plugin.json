@@ -1,0 +1,12 @@
+{
+  "name": "agy-scratchpad",
+  "displayName": "灵感随笔",
+  "version": "0.2.0",
+  "logo": "assets/logo.png",
+  "description": "灵感随笔（AGY Scratchpad）：Antigravity 零 Hook 侧边栏灵感与延后待办暂存本，支持影子置顶常驻折叠小抄（不计待办、对 AI 隐身）及与 agy-memory 的可选零耦合联动。",
+  "suggestedPrompts": [
+    "打开灵感随笔面板查看我暂存的延后待办",
+    "把刚才聊的想法总结润色后记进灵感随笔",
+    "看看我灵感随笔里有哪些待启动条目"
+  ]
+}
