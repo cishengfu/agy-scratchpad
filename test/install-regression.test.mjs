@@ -72,6 +72,27 @@ test('malformed mcp_config.json aborts the installation before modifying target 
   assert.equal(fs.existsSync(dataDir), false);
 });
 
+test('Junction 别名仍遵守源码和数据目录的重叠规则，独立发行子目录可以安装', async t => {
+  const { installPlugin, root, targetDir, dataDir, scriptPath } = await setup(t);
+  const source = path.dirname(path.dirname(scriptPath));
+  const kind = process.platform === 'win32' ? 'junction' : 'dir';
+  const alias = path.join(root, 'alias');
+  fs.symlinkSync(source, alias, kind);
+  assert.throws(() => installPlugin({ targetDir: alias, dataDir }), /源码目录存在冲突/);
+  assert.throws(() => installPlugin({ targetDir: path.join(alias, 'lib', 'future'), dataDir }), /源码目录存在冲突/);
+  assert.ok(!fs.existsSync(path.join(source, 'lib', 'future')));
+  assert.ok(!fs.existsSync(dataDir));
+  fs.mkdirSync(targetDir);
+  const targetAlias = path.join(root, 'target-alias');
+  fs.symlinkSync(targetDir, targetAlias, kind);
+  assert.throws(() => installPlugin({ targetDir, dataDir: path.join(targetAlias, 'future') }), /数据目录与插件目录/);
+  assert.throws(() => installPlugin({ targetDir: path.join(targetAlias, 'future'), dataDir: targetDir }), /数据目录与插件目录/);
+  assert.deepEqual(fs.readdirSync(targetDir), []);
+  const published = path.join(alias, 'dist', 'package');
+  assert.equal(installPlugin({ targetDir: published, dataDir }).targetDir, published);
+  assert.ok(fs.statSync(path.join(source, 'dist', 'package', 'plugin.json')).isFile());
+});
+
 test('installer rejects unrelated/Hook-bearing target and inner symlinks, allows Junction root, and prints clear CLI errors', async t => {
   const { installPlugin, root, targetDir, dataDir, scriptPath } = await setup(t);
   fs.mkdirSync(targetDir);

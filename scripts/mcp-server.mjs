@@ -256,6 +256,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         id: { type: 'string' },
+        expectedFields: { type: 'object', description: '面板编辑开始时的字段值，用于检测并发修改。' },
         title: { type: 'string' },
         body: { type: 'string' },
         status: { type: 'string' },
@@ -542,16 +543,32 @@ function dispatchTool(dataDir, name, args) {
   if (name === 'scratchpad_ui_save') {
     const hasId = typeof args.id === 'string' && args.id.trim();
     const note = hasId
-      ? updateNote(dataDir, args.id.trim(), {
-          ...(args.title !== undefined ? { title: args.title } : {}),
-          ...(args.body !== undefined ? { body: args.body } : {}),
-          ...(args.status !== undefined ? { status: args.status } : {}),
-          ...(args.workspace !== undefined ? { workspace: args.workspace } : {}),
-          ...(args.tags !== undefined ? { tags: args.tags } : {}),
-          ...(args.pinned !== undefined ? { pinned: args.pinned } : {}),
-          ...(args.shadowPinned !== undefined ? { shadowPinned: args.shadowPinned } : {}),
-          ...(args.linkedMemoryId !== undefined ? { linkedMemoryId: args.linkedMemoryId } : {}),
-          ...(args.source !== undefined ? { source: args.source } : {}),
+      ? withNotesLock(dataDir, () => {
+          const id = args.id.trim();
+          if (Object.hasOwn(args, 'expectedFields')) {
+            const base = args.expectedFields;
+            if (!base || Array.isArray(base)) throw new NoteError('原始字段格式无效。');
+            const current = getNote(dataDir, id);
+            if (!current) throw new NoteError('未找到随笔。请先复制草稿。');
+            for (const [field, value] of Object.entries(base)) {
+              if (!Object.hasOwn(current, field) || !Object.hasOwn(args, field)) throw new NoteError('原始字段无效。');
+              const actual = JSON.stringify(current[field]);
+              if (actual !== JSON.stringify(value) && actual !== JSON.stringify(args[field])) {
+                throw new NoteError('同一字段已被其他编辑更新。请复制当前草稿，重新打开随笔后合并。');
+              }
+            }
+          }
+          return updateNote(dataDir, id, {
+            ...(args.title !== undefined ? { title: args.title } : {}),
+            ...(args.body !== undefined ? { body: args.body } : {}),
+            ...(args.status !== undefined ? { status: args.status } : {}),
+            ...(args.workspace !== undefined ? { workspace: args.workspace } : {}),
+            ...(args.tags !== undefined ? { tags: args.tags } : {}),
+            ...(args.pinned !== undefined ? { pinned: args.pinned } : {}),
+            ...(args.shadowPinned !== undefined ? { shadowPinned: args.shadowPinned } : {}),
+            ...(args.linkedMemoryId !== undefined ? { linkedMemoryId: args.linkedMemoryId } : {}),
+            ...(args.source !== undefined ? { source: args.source } : {}),
+          });
         })
       : createNote(dataDir, {
           title: args.title || '未命名随笔',

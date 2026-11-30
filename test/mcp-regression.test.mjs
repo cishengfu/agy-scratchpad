@@ -72,6 +72,20 @@ test('独立字段更新保留未改字段，并拒绝非法参数类型与无�
   assert.equal(getNote(f.data, n.id).body, 'from another writer');
 });
 
+test('同字段发生冲突时保留磁盘版本，未冲突字段及回执丢失后的重复写入可保存', t => {
+  const f = fixture(t);
+  const n = createNote(f.data, { body: '原文', title: '原题' });
+  updateNote(f.data, n.id, { appendBody: '已确认追加' });
+  const save = patch => f.call('scratchpad_ui_save', { id: n.id, ...patch });
+  const conflict = save({ body: '面板草稿', expectedFields: { body: '原文' } });
+  assert.equal(conflict.isError, true);
+  assert.match(conflict.content[0].text, /其他编辑/);
+  assert.equal(getNote(f.data, n.id).body, '原文\n\n已确认追加');
+  const titleEdit = { title: '新题', expectedFields: { title: '原题' } };
+  assert.equal(save(titleEdit).structuredContent.note.title, '新题');
+  assert.equal(save(titleEdit).structuredContent.note.body, '原文\n\n已确认追加');
+});
+
 test('同一查询可命中 ifNoneMatch，切换查询、项目变动和联动删除均会失效', t => {
   const f = fixture(t);
   createNote(f.data, { title: 'alpha', linkedMemoryId: 'mem-test' });

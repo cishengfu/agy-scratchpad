@@ -164,6 +164,41 @@ test('deletion failure leaves the note visible and surfaces error message', asyn
   assert.match(ui.nodes.get('toast-root').html, /磁盘暂时只读/);
 });
 
+test('one failed draft does not starve other autosaves; only edited fields and their observed values are sent', async () => {
+  const notes = [note('one', 'old'), note('two', 'keep outside edits')];
+  const writes = [];
+  const ui = await panel(notes, async req => {
+    if (req.name !== 'scratchpad_ui_save') throw new Error('Unexpected request');
+    writes.push(req.arguments);
+    if (req.arguments.id === 'one') return { isError: true, content: [{ type: 'text', text: '第一张卡暂不可写' }] };
+    return { structuredContent: { note: { ...notes[1], title: req.arguments.title, body: 'changed elsewhere' } } };
+  });
+  ui.type('note-body', 'unsaved one');
+  await ui.fireTimer(400);
+  await ui.select('two');
+  ui.type('note-title', 'edited two');
+  await ui.fireTimer(400);
+  const last = writes.at(-1);
+  assert.deepEqual(last, { id: 'two', title: 'edited two', expectedFields: { title: 'two' } });
+  assert.match(ui.nodes.get('note-list').html, /unsaved one/);
+  assert.match(ui.nodes.get('note-list').html, /changed elsewhere/);
+});
+
+test('同一编辑器内第二个字段以用户实际看到的值为基线', async () => {
+  const original = note('one', 'original body');
+  const writes = [];
+  const ui = await panel([original], async req => {
+    writes.push(req.arguments);
+    return { structuredContent: { note: { ...original, title: '远端标题', body: '我的正文' } } };
+  });
+  ui.type('note-body', '我的正文');
+  await ui.fireTimer(400);
+  assert.equal(ui.nodes.get('note-title').value, 'one');
+  ui.type('note-title', '我的标题');
+  await ui.fireTimer(400);
+  assert.equal(writes[1].expectedFields.title, 'one');
+});
+
 test('note titles, workspace labels and Markdown are shown as text; Markdown links do not become active URLs', async () => {
   const n = { ...note('one', '**<sample>** [local](fixture:example)'), title: '<title>', workspace: '<space>' };
   const ui = await panel([n], () => { throw new Error('Unexpected RPC'); });

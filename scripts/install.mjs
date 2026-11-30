@@ -51,6 +51,25 @@ function within(parent, child) {
   return !rel || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 }
 
+function physicalDirectory(dir) {
+  let parent = dir;
+  try {
+    while (!fs.lstatSync(parent, { throwIfNoEntry: false })) {
+      const ancestor = path.dirname(parent);
+      if (ancestor === parent) throw new Error();
+      parent = ancestor;
+    }
+    return path.join(fs.realpathSync.native(parent), path.relative(parent, dir));
+  } catch {
+    throw new Error('无法确认安装或数据目录的实际位置。');
+  }
+}
+
+function conflictsWithSource(target, source) {
+  return within(target, source) ||
+    ['lib', 'assets', 'scripts', 'ui', 'rules'].some(name => within(path.join(source, name), target));
+}
+
 function expectObject(value, message = '安装配置格式无效。') {
   if (value === undefined) return {};
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(message);
@@ -76,10 +95,9 @@ export function installPlugin(opts = {}) {
   const targetDir = path.resolve(
     opts.targetDir || path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-scratchpad')
   );
-  if (
-    within(targetDir, REPO_ROOT) ||
-    ['lib', 'assets', 'scripts', 'ui', 'rules'].some((name) => within(path.join(REPO_ROOT, name), targetDir))
-  ) {
+  const physicalTarget = physicalDirectory(targetDir);
+  if (conflictsWithSource(targetDir, REPO_ROOT) ||
+      conflictsWithSource(physicalTarget, physicalDirectory(REPO_ROOT))) {
     throw new Error('插件目录与源码目录存在冲突。');
   }
 
@@ -130,7 +148,10 @@ export function installPlugin(opts = {}) {
   }
 
   const dataDir = path.resolve(opts.dataDir || previousHome || path.join(os.homedir(), '.agy-scratchpad'));
-  if (within(dataDir, targetDir) || within(targetDir, dataDir) || dataDir === path.parse(dataDir).root) {
+  const physicalData = physicalDirectory(dataDir);
+  if (within(dataDir, targetDir) || within(targetDir, dataDir) || dataDir === path.parse(dataDir).root ||
+      within(physicalData, physicalTarget) || within(physicalTarget, physicalData) ||
+      physicalData === path.parse(physicalData).root) {
     throw new Error('随笔数据目录与插件目录或磁盘根目录冲突。');
   }
 

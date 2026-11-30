@@ -17,6 +17,7 @@ import {
   listNotes,
   readUtf8File,
   updateNote,
+  withNotesLock,
 } from '../lib/store.mjs';
 
 const moduleUrl = new URL('../lib/store.mjs', import.meta.url).href;
@@ -68,6 +69,52 @@ test('metadata edits preserve hand-edited fields, comments and the existing body
   assert.ok(edited.includes('# my field\r\ncustom: "keep"\r\n'));
   assert.ok(edited.endsWith('---\r\n' + tail));
   assert.equal(getNote(dir, 'legacy').body, 'contents  ');
+});
+
+test('手改的隐私声明在未闭合头部与行尾注释下依然有效', t => {
+  const root = temp(t);
+  createNote(root, { id: 'private' });
+  const file = path.join(root, 'notes', 'private.md');
+  for (const tail of ['---\n私人便笺', '私人便笺']) {
+    fs.writeFileSync(file, "---\n'ShAdOwPiNnEd': true # 我的标记\n" + tail);
+    assert.equal(getNote(root, 'private').shadowPinned, true);
+    assert.deepEqual(listNotes(root, { includeShadow: false }).notes, []);
+    assert.match(getNote(root, 'private').body, /私人便笺/);
+  }
+  fs.writeFileSync(file, '---\nShadowPinned: true\nshadowPinned: false\n---\n便笺');
+  updateNote(root, 'private', { shadowPinned: false });
+  assert.equal(getNote(root, 'private').shadowPinned, false);
+});
+
+test('子目录越界时在读写前返回中文错误，根目录自身可使用 Junction', t => {
+  const root = temp(t);
+  const data = path.join(root, 'data');
+  const neighbor = path.join(root, 'other');
+  fs.mkdirSync(data);
+  fs.mkdirSync(neighbor);
+  fs.symlinkSync(neighbor, path.join(data, 'notes'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => ensureStore(data), /子目录/);
+  assert.deepEqual(fs.readdirSync(neighbor), []);
+});
+
+test('活进程解锁遇一次共享冲突可自动归还，后继持有者不受影响', async t => {
+  const root = temp(t);
+  const lock = path.join(root, '.scratchpad.lock');
+  const rename = fs.renameSync;
+  let blocked = true;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from === lock && blocked) {
+      blocked = false;
+      throw Object.assign(new Error('simulated busy'), { code: 'EBUSY' });
+    }
+    return rename(from, to);
+  });
+  assert.equal(withNotesLock(root, () => 7), 7);
+  assert.ok(fs.existsSync(lock));
+  for (let i = 0; fs.existsSync(lock) && i < 50; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(!fs.existsSync(lock));
+  assert.equal(withNotesLock(root, () => 8), 8);
+  assert.deepEqual(fs.readdirSync(root), []);
 });
 
 test('Junction data/projects dirs and hardlinked notes work cleanly; relative overrides and symlinked note files are rejected', t => {
@@ -143,6 +190,10 @@ test('a same-size replacement changes the revision; transient read errors cannot
 test('two writers append to the same note without losing either update', async t => {
   const dir = temp(t);
   createNote(dir, { id: 'shared', body: 'seed' });
+  // 模拟上次启动留下的旧格式锁；两个写者从同一采集屏障开始。
+  const previousLock = path.join(dir, '.scratchpad.lock');
+  fs.mkdirSync(previousLock);
+  fs.writeFileSync(path.join(previousLock, 'owner.json'), JSON.stringify({ pid: process.pid, started: 0 }));
   const shared = new SharedArrayBuffer(4);
   const program = new URL('data:text/javascript,' + encodeURIComponent(`
     import { workerData } from 'node:worker_threads';

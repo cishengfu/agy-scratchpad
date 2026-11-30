@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -69,6 +70,27 @@ test('a corrupt, incomplete or unreadable ledger cannot authorize a partial dele
   retained();
   fault.mock.restore();
   assert.equal(syncForgottenLinkedNotes(scratch, memory).pruned[0].id, note.id);
+});
+
+test('基础记录不是遗忘事件；恢复事件优先，基线分歧、越界分片均不能授权清理', t => {
+  const { scratch, memory, base, shards, root } = fixture(t);
+  const linked = ['restored', 'disputed', 'encoded'].map(id => createNote(scratch, { linkedMemoryId: id }));
+  rows(base, { id: 'restored', forgotten: true, ts: '2026-04-01T00:00:00Z' },
+    { id: 'disputed', forgotten: false, ts: '2026-01-01T00:00:00Z' },
+    { id: 'encoded', forgotten: true });
+  const digest = 'mem-private-' + createHash('sha256').update('encoded').digest('hex');
+  rows(path.join(shards, 'one.jsonl'), event('unforget', 'restored'),
+    { ...event('unforget', digest), targetIdEncoding: 'sha256' },
+    { id: 'disputed', forgotten: true, ts: '2026-04-01T00:00:00Z' });
+  assert.deepEqual(syncForgottenLinkedNotes(scratch, memory).pruned, []);
+  for (const note of linked) assert.ok(getNote(scratch, note.id));
+  const foreign = path.join(root, 'outside');
+  fs.mkdirSync(foreign);
+  rows(path.join(foreign, 'one.jsonl'), event('forget', 'restored'));
+  fs.renameSync(shards, path.join(memory, 'archived'));
+  fs.symlinkSync(foreign, shards, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.deepEqual(syncForgottenLinkedNotes(scratch, memory).pruned, []);
+  assert.ok(getNote(scratch, linked[0].id));
 });
 
 test('Junction memory root and hardlinked ledger work cleanly (cloud-sync compatible)', t => {

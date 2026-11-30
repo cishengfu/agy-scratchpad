@@ -254,18 +254,8 @@ function renderMarkdownSafe(md) {
   return out.join('') || '<p style="color:var(--fg-3)">（暂无内容）</p>';
 }
 
-const dirtyIds = new Set();
-const snapshotFields = (note) => ({
-  title: note.title,
-  body: note.body,
-  workspace: note.workspace,
-  tags: [...(note.tags || [])],
-  status: note.status,
-  pinned: Boolean(note.pinned),
-  shadowPinned: Boolean(note.shadowPinned),
-  linkedMemoryId: note.linkedMemoryId || '',
-  source: note.source || 'user',
-});
+const dirtyFields = new Map();
+const displayedValues = new WeakMap();
 
 let saveTask = null;
 let readEpoch = 0;
@@ -283,7 +273,7 @@ function editorFocused() {
 function applySnapshot(snap, protectFocus = false) {
   if (!Array.isArray(snap?.notes)) return;
   const local = new Map(state.notes.map((n) => [n.id, n]));
-  const keep = new Set(dirtyIds);
+  const keep = new Set(dirtyFields.keys());
   if (protectFocus && editorFocused() && state.selectedId) keep.add(state.selectedId);
   const incoming = new Map(snap.notes.map((n) => [n.id, n]));
   let skippedCurrent = false;
@@ -396,26 +386,36 @@ function clearSaveTimer() {
 }
 
 async function drainSaves() {
-  while (dirtyIds.size) {
-    const id = dirtyIds.values().next().value;
+  const failed = new Set();
+  while (dirtyFields.size) {
+    const id = [...dirtyFields.keys()].find(key => !failed.has(key));
+    if (!id) break;
     const note = state.notes.find((n) => n.id === id);
     if (!note) {
-      dirtyIds.delete(id);
+      dirtyFields.delete(id);
       continue;
     }
-    const sent = snapshotFields(note);
-    updateSaveHint('保存中...');
+    const edits = dirtyFields.get(id);
+    const sent = { ...edits.values };
+    const expectedFields = { ...edits.original };
+    if (id === state.selectedId) updateSaveHint('保存中...');
     invalidateSnapshot();
     try {
-      const payload = await callUi('scratchpad_ui_save', { id, ...sent });
+      const payload = await callUi('scratchpad_ui_save', { id, ...sent, expectedFields });
       if (payload.note?.id !== id) throw new Error('保存未获确认。');
-      const changedDuringFlight = JSON.stringify(snapshotFields(note)) !== JSON.stringify(sent);
-      if (!changedDuringFlight) {
-        Object.assign(note, payload.note);
-        dirtyIds.delete(id);
-      } else {
-        note.updatedAt = payload.note.updatedAt;
+      for (const [key, value] of Object.entries(sent)) {
+        const input = id === state.selectedId && document.getElementById('note-' + key);
+        if (input) displayedValues.set(input, payload.note[key]);
+        if (edits.values[key] === value) {
+          delete edits.values[key];
+          delete edits.original[key];
+        } else {
+          edits.original[key] = payload.note[key];
+        }
       }
+      Object.assign(note, payload.note, edits.values);
+      const saved = !Object.keys(edits.values).length;
+      if (saved) dirtyFields.delete(id);
       if (payload.counts) state.counts = payload.counts;
       if (payload.workspaces) state.workspaces = payload.workspaces;
       invalidateSnapshot();
@@ -423,22 +423,22 @@ async function drainSaves() {
       renderTopbarSub();
       renderStatusTabs();
       renderNoteList();
-      if (!changedDuringFlight) {
+      if (saved && id === state.selectedId) {
         updateSaveHint(`已自动保存 ${formatShortTime(payload.note.updatedAt)}`);
       }
     } catch (err) {
       invalidateSnapshot();
-      updateSaveHint('保存失败（草稿已保留）');
+      if (id === state.selectedId) updateSaveHint('保存失败（草稿已保留）');
       showToast(err?.message || '保存失败，草稿已保留。');
-      return false;
+      failed.add(id);
     }
   }
-  return true;
+  return failed.size === 0;
 }
 
 function flushPendingSave() {
   clearSaveTimer();
-  if (!saveTask && !dirtyIds.size) return Promise.resolve(true);
+  if (!saveTask && !dirtyFields.size) return Promise.resolve(true);
   if (!saveTask) {
     saveTask = drainSaves().finally(() => {
       saveTask = null;
@@ -447,8 +447,11 @@ function flushPendingSave() {
   return saveTask;
 }
 
-function queueSave(note, immediate = false) {
-  dirtyIds.add(note.id);
+function queueSave(note, key, previousValue, immediate = false) {
+  const edits = dirtyFields.get(note.id) || { values: {}, original: {} };
+  edits.values[key] = note[key];
+  if (!Object.hasOwn(edits.original, key)) edits.original[key] = previousValue;
+  dirtyFields.set(note.id, edits);
   updateSaveHint('待保存...');
   renderNoteList();
   clearSaveTimer();
@@ -469,8 +472,9 @@ function scheduleSave(immediate = false, key) {
         : key === 'workspace'
           ? el.value.trim()
           : el.value;
+  const previous = displayedValues.has(el) ? displayedValues.get(el) : note[key];
   note[key] = value;
-  return queueSave(note, immediate);
+  return queueSave(note, key, previous, immediate);
 }
 
 async function changeFlags(id, action) {
@@ -479,6 +483,8 @@ async function changeFlags(id, action) {
   await flushPendingSave();
   const note = state.notes.find((n) => n.id === id);
   if (!note) return;
+  const key = action === 'pin' ? 'pinned' : action === 'shadow' ? 'shadowPinned' : 'linkedMemoryId';
+  const previous = note[key];
   if (action === 'pin') {
     note.pinned = !note.pinned;
     if (note.pinned) note.shadowPinned = false;
@@ -490,7 +496,8 @@ async function changeFlags(id, action) {
   }
   sortNotesInPlace();
   if (id === state.selectedId) renderEditor();
-  if (await queueSave(note, true)) {
+  await queueSave(note, key, previous, true);
+  if (!dirtyFields.has(id)) {
     if (action === 'shadow') showToast(note.shadowPinned ? '已设为影子置顶' : '已取消影子置顶');
     if (action === 'unlink') showToast('已解除与哈基秘书记忆的关联');
   }
@@ -551,7 +558,7 @@ async function handleDeleteNote(id) {
   try {
     const payload = await callUi('scratchpad_ui_delete', { id });
     if (payload.id !== id || payload.deleted !== true) throw new Error('删除未获确认。');
-    dirtyIds.delete(id);
+    dirtyFields.delete(id);
     state.notes = state.notes.filter((n) => n.id !== id);
     if (payload.counts) state.counts = payload.counts;
     state.selectedId = getFilteredRegularNotes()[0]?.id || '';
@@ -835,7 +842,7 @@ function renderNoteList() {
     state.selectedId = nextId;
     state.confirmDeleteId = '';
     state.wsDropdownOpen = false;
-    state.saveHint = dirtyIds.has(nextId) ? '待保存...' : '';
+    state.saveHint = dirtyFields.has(nextId) ? '待保存...' : '';
     renderNoteList();
     renderEditor();
   }
@@ -1125,12 +1132,12 @@ function renderEditor() {
   `;
 
   const statusSelectEl = document.getElementById('note-status');
+  for (const key of ['title', 'body', 'workspace', 'tags', 'status']) {
+    const input = document.getElementById('note-' + key);
+    if (input) displayedValues.set(input, note[key]);
+  }
   if (statusSelectEl) {
     statusSelectEl.addEventListener('change', (e) => {
-      const current = getSelectedNote();
-      if (!current) return;
-      current.status = e.target.value;
-      renderNoteList();
       scheduleSave(true, 'status');
     });
   }
@@ -1247,7 +1254,7 @@ async function bootstrap() {
 
   app.ontoolinput = ({ arguments: args }) => {
     if (!args || typeof args !== 'object') return;
-    if (dirtyIds.size || saveTask || busyAction || editorFocused()) return;
+    if (dirtyFields.size || saveTask || busyAction || editorFocused()) return;
     if (args.status && STATUS_TABS.some((t) => t.id === args.status)) {
       state.statusFilter = args.status;
     }
@@ -1269,7 +1276,7 @@ async function bootstrap() {
       clearTimeout(state.fallbackTimer);
       state.fallbackTimer = null;
     }
-    const safeToNavigate = !dirtyIds.size && !saveTask && !busyAction && !editorFocused();
+    const safeToNavigate = !dirtyFields.size && !saveTask && !busyAction && !editorFocused();
     if (safeToNavigate && payload.initialStatus && STATUS_TABS.some((t) => t.id === payload.initialStatus)) {
       state.statusFilter = payload.initialStatus;
     }
@@ -1346,11 +1353,11 @@ async function bootstrap() {
     }
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') scheduleFocusSync();
-      else if (!busyAction && dirtyIds.size) flushPendingSave();
+      else if (!busyAction && dirtyFields.size) flushPendingSave();
     });
     window.addEventListener('focus', scheduleFocusSync);
     window.addEventListener('beforeunload', () => {
-      if ((dirtyIds.size > 0 || saveTask) && !busyAction) {
+      if ((dirtyFields.size > 0 || saveTask) && !busyAction) {
         flushPendingSave();
       }
     });
