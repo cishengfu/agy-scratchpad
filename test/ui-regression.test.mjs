@@ -12,7 +12,7 @@ function note(id, body) {
     linkedMemoryId: '', pinned: false, shadowPinned: false, createdAt: '2000-01-02', updatedAt: '2000-01-02' };
 }
 
-async function panel(notes, call) {
+async function panel(notes, call, init = {}) {
   const nodes = new Map();
   const timers = new Map();
   let timeId = 0;
@@ -26,7 +26,7 @@ async function panel(notes, call) {
     getElementById(id) { return nodes.get(id) || null; } };
   const window = events();
   function element(id, tag) {
-    return { ...events(), id, tagName: tag.toUpperCase(), value: '', dataset: {}, style: {}, cards: [],
+    return { ...events(), id, tagName: tag.toUpperCase(), value: '', dataset: {}, style: {}, cards: [], tabs: [],
       contains(node) { return node?.parentId === this.id; },
       focus() { document.activeElement = this; }, select() {},
       set innerHTML(html) {
@@ -43,8 +43,18 @@ async function panel(notes, call) {
           card.dataset.id = m[1];
           return card;
         });
+        this.tabs = [...html.matchAll(/class="status-tab([^"]*)"[^>]*?data-status="([^"]+)"/g)].map(m => {
+          const tab = element('', 'button');
+          tab.className = `status-tab${m[1]}`.trim();
+          tab.dataset.status = m[2];
+          return tab;
+        });
       },
-      querySelectorAll(selector) { return selector === '.note-card' ? this.cards : []; },
+      querySelectorAll(selector) {
+        if (selector === '.note-card') return this.cards;
+        if (selector === '.status-tab') return this.tabs;
+        return [];
+      },
     };
   }
   nodes.set('app', element('app', 'div'));
@@ -59,8 +69,13 @@ async function panel(notes, call) {
   vm.runInNewContext(source, { App, document, window, setTimeout: set, setInterval: set,
     clearTimeout: id => timers.delete(id), clearInterval: id => timers.delete(id) });
   await tick();
-  app.ontoolresult({ structuredContent: { initialNoteId: notes[0].id },
-    _meta: { 'agy-scratchpad/initialSnapshot': snapshot(structuredClone(notes), 'R0') } });
+  app.ontoolresult({
+    structuredContent: {
+      initialNoteId: init.initialNoteId ?? notes[0]?.id ?? '',
+      ...(init.initialStatus ? { initialStatus: init.initialStatus } : {}),
+    },
+    _meta: { 'agy-scratchpad/initialSnapshot': init.snapshot || snapshot(structuredClone(notes), 'R0') },
+  });
   return {
     nodes, document, window, app,
     type(id, value) {
@@ -82,6 +97,18 @@ async function panel(notes, call) {
       card.fire('click', { target: { closest: () => null } });
       await tick();
     },
+    async selectTab(status) {
+      const tab = nodes.get('status-tabs').tabs.find(t => t.dataset.status === status);
+      assert.ok(tab, `No status tab ${status}`);
+      tab.fire('click');
+      await tick();
+    },
+    async toggleEdit() {
+      const btn = nodes.get('btn-edit-mode');
+      assert.ok(btn, 'No #btn-edit-mode');
+      await btn.fire('click');
+      await tick();
+    },
   };
 }
 
@@ -92,6 +119,7 @@ test('input while save is pending is serialized; a delayed poll cannot restore o
   const ui = await panel([original], req => new Promise(resolve => {
     (req.name === 'scratchpad_ui_list' ? reads : writes).push({ req, resolve });
   }));
+  await ui.toggleEdit();
   ui.type('note-body', 'first');
   await ui.fireTimer(400);
   ui.type('note-body', 'second');
@@ -129,6 +157,7 @@ test('single-note save failure surfaces server error, keeps draft safe from poll
     if (req.arguments.id === 'one') return { isError: true, content: [{ type: 'text', text: '关联记忆已遗忘，请解除关联。' }] };
     return { structuredContent: { note: { ...note('new-id', ''), ...req.arguments } } };
   });
+  await ui.toggleEdit();
   ui.type('note-body', 'keep this draft');
   await ui.fireTimer(400);
   assert.equal(ui.nodes.get('save-hint').textContent, '保存失败（草稿已保留）');
@@ -139,11 +168,12 @@ test('single-note save failure surfaces server error, keeps draft safe from poll
   await ui.fireTimer(3000, true);
   assert.ok(ui.nodes.get('note-list').html.includes('keep this draft'));
 
-  // 单条保存失败绝不锁死切换其他卡片、切预览、新建随笔或关闭面板
+  // 单条保存失败绝不锁死切换其他卡片、切编辑/预览、新建随笔或关闭面板
   await ui.select('two');
-  assert.equal(ui.nodes.get('note-title').value, 'two');
   assert.match(ui.nodes.get('editor-pane').html, /second/);
-  await ui.nodes.get('btn-preview').fire('click');
+  await ui.toggleEdit();
+  assert.equal(ui.nodes.get('note-title').value, 'two');
+  await ui.toggleEdit();
   assert.match(ui.nodes.get('editor-pane').html, /md-preview/);
   await ui.nodes.get('btn-new').fire('click');
   assert.ok(ui.nodes.get('note-title'));
@@ -173,9 +203,11 @@ test('one failed draft does not starve other autosaves; only edited fields and t
     if (req.arguments.id === 'one') return { isError: true, content: [{ type: 'text', text: '第一张卡暂不可写' }] };
     return { structuredContent: { note: { ...notes[1], title: req.arguments.title, body: 'changed elsewhere' } } };
   });
+  await ui.toggleEdit();
   ui.type('note-body', 'unsaved one');
   await ui.fireTimer(400);
   await ui.select('two');
+  await ui.toggleEdit();
   ui.type('note-title', 'edited two');
   await ui.fireTimer(400);
   const last = writes.at(-1);
@@ -191,6 +223,7 @@ test('同一编辑器内第二个字段以用户实际看到的值为基线', as
     writes.push(req.arguments);
     return { structuredContent: { note: { ...original, title: '远端标题', body: '我的正文' } } };
   });
+  await ui.toggleEdit();
   ui.type('note-body', '我的正文');
   await ui.fireTimer(400);
   assert.equal(ui.nodes.get('note-title').value, 'one');
@@ -204,8 +237,180 @@ test('note titles, workspace labels and Markdown are shown as text; Markdown lin
   const ui = await panel([n], () => { throw new Error('Unexpected RPC'); });
   assert.match(ui.nodes.get('note-list').html, /&lt;title&gt;/);
   assert.match(ui.nodes.get('note-list').html, /&lt;space&gt;/);
-  await ui.nodes.get('btn-preview').fire('click');
   const html = ui.nodes.get('editor-pane').html;
+  assert.match(html, /class="md-preview"/);
   assert.match(html, /<strong>&lt;sample&gt;<\/strong>/);
   assert.ok(!html.includes('href='));
+  await ui.toggleEdit();
+  assert.ok(ui.nodes.get('note-body'));
+});
+
+test('archived tab is hidden when count is 0, shown when > 0, and falls back to pending when last archived note is removed', async () => {
+  const n1 = note('one', 'pending body');
+  const n2 = note('two', 'second pending');
+  const ui = await panel([n1, n2], async req => {
+    if (req.name === 'scratchpad_ui_save' && req.arguments.id === 'one') {
+      return {
+        structuredContent: {
+          note: { ...n1, status: req.arguments.status },
+          counts: { all: 2, pending: 1, discussing: 0, done: 0, archived: 1, shadow: 0 },
+        },
+      };
+    }
+    if (req.name === 'scratchpad_ui_delete' && req.arguments.id === 'one') {
+      return {
+        structuredContent: {
+          id: 'one',
+          deleted: true,
+          counts: { all: 1, pending: 1, discussing: 0, done: 0, archived: 0, shadow: 0 },
+        },
+      };
+    }
+    throw new Error(`Unexpected RPC: ${req.name}`);
+  });
+
+  assert.equal(ui.nodes.get('status-tabs').html.includes('data-status="archived"'), false);
+  assert.match(ui.nodes.get('editor-pane').html, /<option value="archived"[^>]*>已归档<\/option>/);
+
+  const statusSelect = ui.nodes.get('note-status');
+  statusSelect.value = 'archived';
+  await statusSelect.fire('change');
+  await tick();
+
+  assert.ok(ui.nodes.get('status-tabs').html.includes('data-status="archived"'));
+  assert.ok(ui.nodes.get('status-tabs').html.includes('已归档 1'));
+
+  await ui.selectTab('archived');
+  assert.ok(ui.nodes.get('note-list').html.includes('pending body'));
+  assert.equal(ui.nodes.get('note-list').html.includes('second pending'), false);
+
+  ui.nodes.get('btn-delete').fire('click');
+  await tick();
+  ui.nodes.get('btn-delete').fire('click');
+  await tick();
+
+  const tabsHtml = ui.nodes.get('status-tabs').html;
+  assert.equal(tabsHtml.includes('data-status="archived"'), false);
+  assert.match(tabsHtml, /class="status-tab active" data-status="pending"/);
+  assert.ok(ui.nodes.get('note-list').html.includes('second pending'));
+  assert.match(ui.nodes.get('editor-pane').html, /<h2 class="preview-title">two<\/h2>/);
+});
+
+test('initialStatus archived stays active when initial snapshot has archived notes', async () => {
+  const archivedNote = { ...note('arch-1', 'archived body'), status: 'archived' };
+  const pendingNote = note('pend-1', 'pending body');
+  const ui = await panel(
+    [archivedNote, pendingNote],
+    () => { throw new Error('Unexpected RPC'); },
+    {
+      initialStatus: 'archived',
+      initialNoteId: 'arch-1',
+      snapshot: {
+        notes: [archivedNote, pendingNote],
+        revision: 'R-arch',
+        counts: { all: 2, pending: 1, discussing: 0, done: 0, archived: 1, shadow: 0 },
+        workspaces: [],
+      },
+    }
+  );
+
+  const tabsHtml = ui.nodes.get('status-tabs').html;
+  assert.match(tabsHtml, /class="status-tab active" data-status="archived"/);
+  assert.ok(ui.nodes.get('note-list').html.includes('archived body'));
+  assert.equal(ui.nodes.get('note-list').html.includes('pending body'), false);
+});
+
+test('per-note independent Markdown preview/edit state and newly created note transition', async () => {
+  const a = note('note-a', '## A 标题\n正文A');
+  const b = note('note-b', '## B 标题\n正文B');
+  let createdSeq = 0;
+  const ui = await panel([a, b], async req => {
+    if (req.name === 'scratchpad_ui_save' && !req.arguments.id) {
+      createdSeq += 1;
+      return {
+        structuredContent: {
+          note: note(`new-${createdSeq}`, ''),
+          counts: { all: 2 + createdSeq, pending: 2 + createdSeq, discussing: 0, done: 0, archived: 0, shadow: 0 },
+          workspaces: [],
+        },
+      };
+    }
+    if (req.name === 'scratchpad_ui_save') {
+      const targetId = req.arguments.id;
+      const base = targetId === 'note-a' ? a : targetId === 'note-b' ? b : note(targetId, '');
+      return {
+        structuredContent: {
+          note: { ...base, ...req.arguments },
+          counts: { all: 2 + createdSeq, pending: 2 + createdSeq, discussing: 0, done: 0, archived: 0, shadow: 0 },
+          workspaces: [],
+        },
+      };
+    }
+    throw new Error(`Unexpected RPC: ${req.name}`);
+  });
+
+  // 1. 已有便签默认呈 Markdown 预览态，带独立「编辑」按钮且无输入框
+  assert.match(ui.nodes.get('editor-pane').html, /class="md-preview"/);
+  assert.equal(ui.nodes.get('btn-edit-mode').html, undefined);
+  assert.match(ui.nodes.get('editor-pane').html, /id="btn-edit-mode"[^>]*>编辑<\/button>/);
+  assert.equal(ui.nodes.get('note-body'), undefined);
+
+  // 2. 便签 A 点「编辑」后独立保持编辑态；切到 B 时 B 保持预览态，再切回 A 时 A 仍保持编辑态
+  await ui.toggleEdit();
+  assert.ok(ui.nodes.get('note-body'));
+  assert.match(ui.nodes.get('editor-pane').html, /id="btn-edit-mode"[^>]*>完成编辑<\/button>/);
+
+  await ui.select('note-b');
+  assert.equal(ui.nodes.get('note-body'), undefined);
+  assert.match(ui.nodes.get('editor-pane').html, /class="md-preview"/);
+
+  await ui.select('note-a');
+  assert.ok(ui.nodes.get('note-body'));
+  assert.match(ui.nodes.get('editor-pane').html, /id="btn-edit-mode"[^>]*>完成编辑<\/button>/);
+
+  // 3. 新建便签进入编辑态，编辑后点「完成编辑」立刻保存并切为 Markdown 预览态
+  await ui.nodes.get('btn-new').fire('click');
+  await tick();
+  assert.ok(ui.nodes.get('note-body'));
+  ui.type('note-body', '**刚新建的笔记**');
+  await ui.toggleEdit();
+  assert.equal(ui.nodes.get('note-body'), undefined);
+  assert.match(ui.nodes.get('editor-pane').html, /<strong>刚新建的笔记<\/strong>/);
+
+  // 4. 新建便签未点「完成编辑」直接切到其他便签，再切回时也已自动转为 Markdown 预览态
+  await ui.nodes.get('btn-new').fire('click');
+  await tick();
+  assert.ok(ui.nodes.get('note-body'));
+  ui.type('note-body', '## 自动转预览');
+  await ui.select('note-b');
+  await ui.select('new-2');
+  assert.equal(ui.nodes.get('note-body'), undefined);
+  assert.match(ui.nodes.get('editor-pane').html, /<h2>自动转预览<\/h2>/);
+});
+
+test('审计回归: 初始拉取失败后新建随笔成功，立即清除错误遮罩并展示编辑器', async () => {
+  const ui = await panel([], async (req) => {
+    if (req.name === 'scratchpad_ui_list') {
+      throw new Error('模拟初始列表加载失败');
+    }
+    if (req.name === 'scratchpad_ui_save' && !req.arguments.id) {
+      return {
+        structuredContent: {
+          note: note('new-recovered', ''),
+          counts: { all: 1, pending: 1, discussing: 0, done: 0, archived: 0, shadow: 0 },
+          workspaces: [],
+        },
+      };
+    }
+    throw new Error(`Unexpected RPC: ${req.name}`);
+  });
+  await ui.nodes.get('btn-refresh').fire('click');
+  await tick();
+  await ui.fireTimer(500);
+  await tick();
+  assert.match(ui.nodes.get('editor-pane').html, /模拟初始列表加载失败|读取随笔列表失败/);
+  await ui.nodes.get('btn-new').fire('click');
+  await tick();
+  assert.ok(ui.nodes.get('note-title'));
+  assert.ok(ui.nodes.get('note-body'));
 });

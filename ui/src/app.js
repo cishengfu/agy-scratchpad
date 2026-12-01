@@ -29,7 +29,8 @@ const state = {
   query: '',
   selectedId: '',
   shadowExpanded: false,
-  previewMode: false,
+  editingNoteIds: new Set(),
+  newlyCreatedEditIds: new Set(),
   confirmDeleteId: '',
   loading: true,
   saveHint: '',
@@ -136,6 +137,20 @@ function getFilteredShadowNotes() {
 
 function getSelectedNote() {
   return state.notes.find((n) => n.id === state.selectedId) || null;
+}
+
+function isNoteEditing(id) {
+  return Boolean(id && state.editingNoteIds.has(id));
+}
+
+async function finishEditingNote(id) {
+  if (!id) return;
+  await flushPendingSave();
+  state.editingNoteIds.delete(id);
+  state.newlyCreatedEditIds.delete(id);
+  if (id === state.selectedId) {
+    renderEditor();
+  }
 }
 
 function getTitleInputValue(title) {
@@ -290,6 +305,7 @@ function applySnapshot(snap, protectFocus = false) {
   state.lastRevision = skippedCurrent ? '' : snap.revision || '';
   state.loading = false;
   state.error = '';
+  reconcileStatusFilter();
   if (!getSelectedNote()) {
     state.selectedId = getFilteredRegularNotes()[0]?.id || state.notes.find((n) => !n.shadowPinned)?.id || '';
   }
@@ -418,6 +434,7 @@ async function drainSaves() {
       if (saved) dirtyFields.delete(id);
       if (payload.counts) state.counts = payload.counts;
       if (payload.workspaces) state.workspaces = payload.workspaces;
+      reconcileStatusFilter();
       invalidateSnapshot();
       sortNotesInPlace();
       renderTopbarSub();
@@ -525,7 +542,10 @@ async function handleCreateNote() {
     if (payload.counts) state.counts = payload.counts;
     if (payload.workspaces) state.workspaces = payload.workspaces;
     state.selectedId = payload.note.id;
-    state.previewMode = false;
+    state.loading = false;
+    state.error = '';
+    state.editingNoteIds.add(payload.note.id);
+    state.newlyCreatedEditIds.add(payload.note.id);
     state.confirmDeleteId = '';
     state.wsDropdownOpen = false;
     closeContextMenu();
@@ -559,8 +579,11 @@ async function handleDeleteNote(id) {
     const payload = await callUi('scratchpad_ui_delete', { id });
     if (payload.id !== id || payload.deleted !== true) throw new Error('删除未获确认。');
     dirtyFields.delete(id);
+    state.editingNoteIds.delete(id);
+    state.newlyCreatedEditIds.delete(id);
     state.notes = state.notes.filter((n) => n.id !== id);
     if (payload.counts) state.counts = payload.counts;
+    reconcileStatusFilter();
     state.selectedId = getFilteredRegularNotes()[0]?.id || '';
     showToast('已删除随笔');
   } catch (err) {
@@ -711,10 +734,27 @@ function renderTopbarSub() {
   el.textContent = `共 ${state.counts.all || 0} 条 · 待启动 ${state.counts.pending || 0} 条${shadowPart}`;
 }
 
+function getArchivedCount() {
+  return Number.isSafeInteger(state.counts.archived) ? state.counts.archived : 0;
+}
+
+function getVisibleStatusTabs() {
+  const archivedCount = getArchivedCount();
+  return STATUS_TABS.filter((t) => t.id !== 'archived' || archivedCount > 0);
+}
+
+function reconcileStatusFilter() {
+  if (state.loading) return;
+  if (state.statusFilter === 'archived' && getArchivedCount() === 0) {
+    state.statusFilter = 'pending';
+  }
+}
+
 function renderStatusTabs() {
   const el = document.getElementById('status-tabs');
   if (!el) return;
-  el.innerHTML = STATUS_TABS.map((t) => {
+  reconcileStatusFilter();
+  el.innerHTML = getVisibleStatusTabs().map((t) => {
     const active = state.statusFilter === t.id ? 'active' : '';
     const count = Number.isSafeInteger(state.counts[t.id]) ? state.counts[t.id] : 0;
     return `<button type="button" class="status-tab ${active}" data-status="${t.id}">${t.label} ${count}</button>`;
@@ -838,7 +878,12 @@ function renderNoteList() {
 
   async function selectCard(nextId) {
     if (!nextId || nextId === state.selectedId || busyAction) return;
+    const prevId = state.selectedId;
     await flushPendingSave();
+    if (prevId && state.newlyCreatedEditIds.has(prevId)) {
+      state.editingNoteIds.delete(prevId);
+      state.newlyCreatedEditIds.delete(prevId);
+    }
     state.selectedId = nextId;
     state.confirmDeleteId = '';
     state.wsDropdownOpen = false;
@@ -910,7 +955,7 @@ function renderContextMenu() {
     return;
   }
 
-  const isCurrentAndPreview = target.id === state.selectedId && state.previewMode;
+  const targetEditing = isNoteEditing(target.id);
   const pinLabel = target.shadowPinned ? '改为普通置顶' : target.pinned ? '取消置顶' : '置顶随笔';
   const shadowTitle = target.shadowPinned ? '取消影子置顶' : '设为影子置顶';
   const shadowDesc = target.shadowPinned ? '恢复至常规列表与原状态计数' : '常驻折叠小抄 · 不计待办 · 对 AI 隐身';
@@ -929,8 +974,8 @@ function renderContextMenu() {
         </span>
       </button>
       <button type="button" class="context-menu-item" role="menuitem" data-action="preview">
-        <span>👁</span>
-        <span>${isCurrentAndPreview ? '返回编辑' : 'Markdown 预览'}</span>
+        <span>${targetEditing ? '👁' : '✏️'}</span>
+        <span>${targetEditing ? '完成编辑（转预览）' : '进入编辑'}</span>
       </button>
       <button type="button" class="context-menu-item" role="menuitem" data-action="copy">
         <span>📋</span>
@@ -960,14 +1005,22 @@ function renderContextMenu() {
           await toggleShadowPinNote(targetId);
         } else if (action === 'preview') {
           if (busyAction) return;
+          const prevId = state.selectedId;
           await flushPendingSave();
+          if (targetId !== prevId && prevId && state.newlyCreatedEditIds.has(prevId)) {
+            state.editingNoteIds.delete(prevId);
+            state.newlyCreatedEditIds.delete(prevId);
+          }
+          if (isNoteEditing(targetId)) {
+            state.editingNoteIds.delete(targetId);
+            state.newlyCreatedEditIds.delete(targetId);
+          } else {
+            state.editingNoteIds.add(targetId);
+          }
           if (targetId !== state.selectedId) {
             state.selectedId = targetId;
             state.confirmDeleteId = '';
             state.wsDropdownOpen = false;
-            state.previewMode = true;
-          } else {
-            state.previewMode = !state.previewMode;
           }
           renderNoteList();
           renderEditor();
@@ -1073,6 +1126,7 @@ function renderEditor() {
     return;
   }
 
+  const editing = isNoteEditing(note.id);
   const isConfirming = state.confirmDeleteId === note.id;
   const sendBtn = state.canSendMessage ? '<button type="button" class="btn" id="btn-send">发到当前对话</button>' : '';
   const linkPillHtml = note.linkedMemoryId
@@ -1097,12 +1151,41 @@ function renderEditor() {
         </select>
       `;
 
+  const headerHtml = editing
+    ? `
+        <div class="editor-header">
+          <input type="text" id="note-title" class="title-input" value="${escapeHtml(getTitleInputValue(note.title))}" placeholder="输入随笔标题（未填时左侧显示“新随笔”）..." />
+          <div class="meta-row">
+            <div class="workspace-picker" id="workspace-picker">
+              <input type="text" id="note-workspace" class="meta-input" autocomplete="off" value="${escapeHtml(note.workspace || '')}" placeholder="所属项目（点击选择或手输）" />
+              <button type="button" class="workspace-toggle-btn" id="btn-workspace-toggle" title="展开可选项目" aria-label="展开可选项目">▾</button>
+              <div class="workspace-dropdown" id="workspace-dropdown" hidden></div>
+            </div>
+            <input type="text" id="note-tags" class="meta-input" value="${escapeHtml((note.tags || []).join(', '))}" placeholder="标签，用逗号分隔（可选）" />
+          </div>
+        </div>
+      `
+    : `
+        <div class="editor-header preview-header">
+          <h2 class="preview-title">${escapeHtml(note.title || '新随笔')}</h2>
+          ${
+            note.workspace || (note.tags && note.tags.length > 0)
+              ? `<div class="preview-meta-row">${note.workspace ? `<span class="badge badge-ws">${escapeHtml(note.workspace)}</span>` : ''}${(note.tags || []).map((tg) => `<span class="badge">#${escapeHtml(tg)}</span>`).join('')}</div>`
+              : ''
+          }
+        </div>
+      `;
+
+  const bodyHtml = editing
+    ? `<textarea id="note-body" class="body-textarea" placeholder="写下想法、延后原因、待确认问题或参考线索（支持 Markdown，输入自动实时保存，Ctrl+Enter 完成编辑）...">${escapeHtml(note.body || '')}</textarea>`
+    : `<div class="md-preview">${note.body?.trim() ? renderMarkdownSafe(note.body) : '<p class="md-empty-hint">（暂无正文，点击上方「编辑」开始记录）</p>'}</div>`;
+
   el.innerHTML = `
     <div class="editor-toolbar">
       <div class="toolbar-group">
         ${statusControlHtml}
         ${linkPillHtml}
-        <button type="button" class="btn ${state.previewMode ? 'btn-active' : ''}" id="btn-preview">${state.previewMode ? '返回编辑' : 'Markdown 预览'}</button>
+        <button type="button" class="btn ${editing ? 'btn-active' : 'btn-primary'}" id="btn-edit-mode" title="${editing ? '保存并切换为 Markdown 预览 (Ctrl+Enter)' : '进入编辑模式修改内容'}">${editing ? '完成编辑' : '编辑'}</button>
         <button type="button" class="btn" id="btn-copy">复制 Markdown</button>
         ${sendBtn}
       </div>
@@ -1111,23 +1194,9 @@ function renderEditor() {
         <button type="button" class="btn ${isConfirming ? 'btn-danger-solid' : 'btn-danger'}" id="btn-delete">${isConfirming ? '确认删除?' : '删除'}</button>
       </div>
     </div>
-    <div class="editor-header">
-      <input type="text" id="note-title" class="title-input" value="${escapeHtml(getTitleInputValue(note.title))}" placeholder="输入随笔标题（未填时左侧显示“新随笔”）..." />
-      <div class="meta-row">
-        <div class="workspace-picker" id="workspace-picker">
-          <input type="text" id="note-workspace" class="meta-input" autocomplete="off" value="${escapeHtml(note.workspace || '')}" placeholder="所属项目（点击选择或手输）" />
-          <button type="button" class="workspace-toggle-btn" id="btn-workspace-toggle" title="展开可选项目" aria-label="展开可选项目">▾</button>
-          <div class="workspace-dropdown" id="workspace-dropdown" hidden></div>
-        </div>
-        <input type="text" id="note-tags" class="meta-input" value="${escapeHtml((note.tags || []).join(', '))}" placeholder="标签，用逗号分隔（可选）" />
-      </div>
-    </div>
+    ${headerHtml}
     <div class="editor-body-wrap">
-      ${
-        state.previewMode
-          ? `<div class="md-preview">${renderMarkdownSafe(note.body)}</div>`
-          : `<textarea id="note-body" class="body-textarea" placeholder="写下想法、延后原因、待确认问题或参考线索（支持 Markdown，输入自动实时保存）...">${escapeHtml(note.body || '')}</textarea>`
-      }
+      ${bodyHtml}
     </div>
   `;
 
@@ -1158,10 +1227,18 @@ function renderEditor() {
     });
   }
 
-  document.getElementById('btn-preview').addEventListener('click', async () => {
-    await flushPendingSave();
-    state.previewMode = !state.previewMode;
-    renderEditor();
+  document.getElementById('btn-edit-mode').addEventListener('click', async () => {
+    const current = getSelectedNote();
+    if (!current) return;
+    if (isNoteEditing(current.id)) {
+      await finishEditingNote(current.id);
+    } else {
+      await flushPendingSave();
+      state.editingNoteIds.add(current.id);
+      renderEditor();
+      const focusId = !getTitleInputValue(current.title) ? 'note-title' : 'note-body';
+      document.getElementById(focusId)?.focus();
+    }
   });
 
   document.getElementById('btn-copy').addEventListener('click', async () => {
@@ -1230,6 +1307,13 @@ function renderEditor() {
     inputEl.addEventListener('input', () => scheduleSave(false, fieldId.slice('note-'.length)));
     inputEl.addEventListener('blur', () => {
       flushPendingSave();
+    });
+    inputEl.addEventListener('keydown', async (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        const current = getSelectedNote();
+        if (current) await finishEditingNote(current.id);
+      }
     });
   }
 }
