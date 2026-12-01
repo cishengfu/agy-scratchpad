@@ -306,11 +306,15 @@ function applySnapshot(snap, protectFocus = false) {
   state.loading = false;
   state.error = '';
   reconcileStatusFilter();
+  const previousId = state.selectedId;
   if (!getSelectedNote()) {
     state.selectedId = getFilteredRegularNotes()[0]?.id || state.notes.find((n) => !n.shadowPinned)?.id || '';
+    state.saveHint = dirtyFields.has(state.selectedId) ? '待保存...' : '';
+    state.confirmDeleteId = '';
+    state.wsDropdownOpen = false;
   }
   if (getSelectedNote()?.shadowPinned) state.shadowExpanded = true;
-  if (keep.has(state.selectedId) && local.has(state.selectedId)) {
+  if (state.selectedId === previousId && keep.has(previousId) && local.has(previousId)) {
     renderTopbarSub();
     renderStatusTabs();
     renderNoteList();
@@ -1177,7 +1181,7 @@ function renderEditor() {
       `;
 
   const bodyHtml = editing
-    ? `<textarea id="note-body" class="body-textarea" placeholder="写下想法、延后原因、待确认问题或参考线索（支持 Markdown，输入自动实时保存，Ctrl+Enter 完成编辑）...">${escapeHtml(note.body || '')}</textarea>`
+    ? `<textarea id="note-body" class="body-textarea" placeholder="写下想法、延后原因、待确认问题或参考线索（支持 Markdown，输入自动实时保存，Ctrl+Enter 完成编辑）..."></textarea>`
     : `<div class="md-preview">${note.body?.trim() ? renderMarkdownSafe(note.body) : '<p class="md-empty-hint">（暂无正文，点击上方「编辑」开始记录）</p>'}</div>`;
 
   el.innerHTML = `
@@ -1200,6 +1204,7 @@ function renderEditor() {
     </div>
   `;
 
+  if (editing) document.getElementById('note-body').value = note.body || '';
   const statusSelectEl = document.getElementById('note-status');
   for (const key of ['title', 'body', 'workspace', 'tags', 'status']) {
     const input = document.getElementById('note-' + key);

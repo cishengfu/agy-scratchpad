@@ -135,3 +135,56 @@ test('installer rejects unrelated/Hook-bearing target and inner symlinks, allows
   const res = installPlugin({ targetDir: linkedTarget, dataDir });
   assert.equal(fs.existsSync(path.join(res.targetDir, 'plugin.json')), true);
 });
+
+for (const mode of ['node', 'agy-cmd', 'missing']) {
+  test(`Windows install.bat 单文件入口原样保留特殊路径参数与退出码 (${mode})`, { skip: process.platform !== 'win32' }, (t) => {
+    const tmp = fs.realpathSync(os.tmpdir());
+    const root = fs.mkdtempSync(path.join(tmp, 'sp-bat-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const plugin = path.join(root, '中文 安装包 ! %TEST_WORD% & (本机)');
+    const profile = path.join(root, '个人目录 & ! %TEST_WORD%');
+    const appData = path.join(profile, 'AppData', 'Roaming');
+    const bin = path.join(appData, 'Antigravity', 'bin');
+    const scriptDir = path.join(plugin, 'scripts');
+    fs.mkdirSync(scriptDir, { recursive: true });
+    fs.mkdirSync(bin, { recursive: true });
+    fs.copyFileSync(path.join(repo, 'install.bat'), path.join(plugin, 'install.bat'));
+    fs.writeFileSync(
+      path.join(scriptDir, 'install.mjs'),
+      "import fs from 'node:fs';\nfs.writeFileSync(process.env.TEST_RECORD, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }));\nprocess.exitCode = Number(process.env.TEST_STATUS);\n"
+    );
+    if (mode === 'agy-cmd') {
+      fs.writeFileSync(path.join(bin, 'agy-node.cmd'), '@echo off\r\n"%TEST_NODE%" %*\r\nexit /b %errorlevel%\r\n');
+    }
+    const sys = process.env.SystemRoot;
+    const shell = path.join(sys, 'System32', 'cmd.exe');
+    const runtimeDir = mode === 'node' ? path.dirname(process.execPath) : root;
+    const status = mode === 'agy-cmd' ? 7 : 0;
+    const env = {
+      SystemRoot: sys, ComSpec: shell, Path: runtimeDir + ';' + path.dirname(shell), PATHEXT: '.COM;.EXE;.BAT;.CMD',
+      USERPROFILE: profile, HOME: profile, APPDATA: appData, LOCALAPPDATA: profile, TEMP: root, TMP: root,
+      TEST_NODE: process.execPath, TEST_RECORD: path.join(root, 'argv.json'), TEST_STATUS: String(status),
+      TEST_BATCH: path.join(plugin, 'install.bat'), TEST_WORD: 'ordinary',
+      TEST_TARGET: '相对位置\\中文 & (甲) ! %TEST_WORD%\\',
+      TEST_DATA: path.join(root, '随笔 ! %TEST_WORD% & (乙)'),
+    };
+    const cli = mode === 'missing'
+      ? '"%TEST_BATCH%" --no-pause'
+      : '"%TEST_BATCH%" --target "%TEST_TARGET%" --no-pause --data-dir "%TEST_DATA%"';
+    const child = spawnSync(shell, ['/d', '/v:off', '/s', '/c', '"' + cli + '"'], {
+      cwd: root, env, encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: true, timeout: 10000,
+    });
+    assert.ifError(child.error);
+    const out = child.stdout + child.stderr;
+    if (mode === 'missing') {
+      assert.equal(child.status, 1, out);
+      assert.match(out, /未检测到/);
+      assert.equal(fs.existsSync(env.TEST_RECORD), false);
+      return;
+    }
+    assert.equal(child.status, status, out);
+    const logged = JSON.parse(fs.readFileSync(env.TEST_RECORD, 'utf8'));
+    assert.deepEqual(logged.args, ['--target', env.TEST_TARGET, '--data-dir', env.TEST_DATA]);
+    assert.equal(logged.cwd, root);
+  });
+}
