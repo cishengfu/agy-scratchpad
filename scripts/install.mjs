@@ -88,6 +88,21 @@ function readConfigFile(file) {
 }
 
 /**
+ * 解析当前 Node 运行时（兼容普通 node 与 Antigravity 内置 agy-node）。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {string} [execPath]
+ */
+export function resolveNodeRuntime(env = process.env, execPath = process.execPath) {
+  if (env?.ELECTRON_RUN_AS_NODE !== '1') {
+    return { mcpCommand: execPath, mcpEnvExtra: {} };
+  }
+  return {
+    mcpCommand: execPath,
+    mcpEnvExtra: { ELECTRON_RUN_AS_NODE: '1' },
+  };
+}
+
+/**
  * 将哈基随笔安装到指定 Antigravity 插件目录，并幂等初始化独立随笔数据目录。
  * @param {{ targetDir?: string, dataDir?: string }} [opts]
  */
@@ -155,17 +170,22 @@ export function installPlugin(opts = {}) {
     throw new Error('随笔数据目录与插件目录或磁盘根目录冲突。');
   }
 
+  const runtime = resolveNodeRuntime();
   const tools = { ...expectObject(own.tools) };
   for (const tool of ['scratchpad_open', 'scratchpad_add', 'scratchpad_list', 'scratchpad_update']) {
     tools[tool] = { ...expectObject(tools[tool]), eager: true };
+  }
+  const nextEnv = { ...env, AGY_SCRATCHPAD_HOME: dataDir, ...runtime.mcpEnvExtra };
+  if (!runtime.mcpEnvExtra.ELECTRON_RUN_AS_NODE) {
+    delete nextEnv.ELECTRON_RUN_AS_NODE;
   }
   config.mcpServers = {
     ...servers,
     'agy-scratchpad': {
       ...own,
-      command: process.execPath,
+      command: runtime.mcpCommand,
       args: [mcpServerPath],
-      env: { ...env, AGY_SCRATCHPAD_HOME: dataDir },
+      env: nextEnv,
       tools,
     },
   };

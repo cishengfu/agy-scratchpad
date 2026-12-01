@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "agy-scratchpad": {
+      "command": "node",
+      "args": [
+        "scripts/mcp-server.mjs"
+      ],
+      "tools": {
+        "scratchpad_open": {
+          "eager": true
+        },
+        "scratchpad_add": {
+          "eager": true
+        },
+        "scratchpad_list": {
+          "eager": true
+        },
+        "scratchpad_update": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

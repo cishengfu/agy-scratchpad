@@ -3,7 +3,7 @@
   <h1>哈基随笔 · AGY Scratchpad</h1>
   <p>专为 Google Antigravity 打造的零 Hook 侧边栏灵感与延后待办暂存本</p>
   <p>
-    <img src="https://img.shields.io/badge/version-v0.2.0-blue?style=flat-square" alt="version" />
+    <img src="https://img.shields.io/badge/version-v0.2.1-blue?style=flat-square" alt="version" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="license" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="node" />
     <img src="https://img.shields.io/badge/hooks-zero-purple?style=flat-square" alt="zero-hooks" />
@@ -25,13 +25,23 @@
   - 事情做完可将随笔标为「已转化」；若在 `agy-memory` 中遗忘了对应记忆（含在哈基秘书面板手动点击「别再提」），打开或查询随笔本时将**只读探测多设备分片墓碑并自动同步删除**关联随笔。
 - **纯文本独立存储**：每条随笔单独存为 `~/.agy-scratchpad/notes/<id>.md`（单行 JSON-YAML Frontmatter + Markdown 正文，支持 `AGY_SCRATCHPAD_HOME` 覆盖），升级绝不覆盖已有数据。
 
-## 快速安装（Node.js >= 20）
+## 快速安装
 
-> 🤖 **懒人一键安装**：直接把下面这句话发给 Antigravity，让 Agent 替你克隆、验测并装好：
+### 方式一：AGY Market 一键安装（推荐）
+在 **AGY Market** 侧边栏搜索 `agy-scratchpad`（哈基随笔）一键安装，或运行：
+```bash
+npx --yes github:azwosile/agy-market add https://github.com/cishengfu/agy-scratchpad
+```
+
+### 方式二：一句话发给 Antigravity AI 自安装
+> 🤖 **懒人一键安装**：直接把下面这句话发给 Antigravity，让 Agent 按 [`INSTALL_AGENT.md`](./INSTALL_AGENT.md) 替你克隆、验测并装好：
 > ```text
-> 请帮我把 https://github.com/cishengfu/agy-scratchpad 克隆到本地，先跑完 node --test test/all.test.mjs 确认全绿，再运行 node scripts/install.mjs 完成安装（仓库已内置构建好的 ui/scratchpad.html，无需额外 npm install）。
+> 请阅读 https://github.com/cishengfu/agy-scratchpad 的 INSTALL_AGENT.md，帮我克隆到本地跑完测试并完成安装（仓库已内置 ui/scratchpad.html，无需额外 npm install）。
 > ```
 
+### 方式三：Windows 双击 `install.bat`（免装 Node.js）或命令行
+- **Windows 双击安装包**：下载或克隆仓库后，直接双击根目录 **`install.bat`**（自动复用 Antigravity 内置 `agy-node`，无需单独安装 Node.js）。
+- **命令行安装（Node.js >= 20）**：
 ```bash
 git clone https://github.com/cishengfu/agy-scratchpad.git
 cd agy-scratchpad

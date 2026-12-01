@@ -20,7 +20,7 @@ import {
   updateNote,
 } from '../lib/store.mjs';
 import { readMemoryForgetStateMap, syncForgottenLinkedNotes } from '../lib/memory-link.mjs';
-import { installPlugin } from '../scripts/install.mjs';
+import { installPlugin, resolveNodeRuntime } from '../scripts/install.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MCP_SERVER_PATH = path.join(REPO_ROOT, 'scripts', 'mcp-server.mjs');
@@ -655,4 +655,13 @@ test('auto-sync: getNotesRevision 指纹变更与 scratchpad_ui_list 增量同�
     removeDirSafe(tmpProjects);
     removeDirSafe(tmpMem);
   }
+});
+
+test('install: resolveNodeRuntime 在 agy-node 模式下透传 ELECTRON_RUN_AS_NODE=1', () => {
+  const normal = resolveNodeRuntime({}, '/usr/bin/node');
+  assert.deepEqual(normal, { mcpCommand: '/usr/bin/node', mcpEnvExtra: {} });
+
+  const agyMode = resolveNodeRuntime({ ELECTRON_RUN_AS_NODE: '1' }, 'C:\\Fake\\Antigravity.exe');
+  assert.equal(agyMode.mcpCommand, 'C:\\Fake\\Antigravity.exe');
+  assert.deepEqual(agyMode.mcpEnvExtra, { ELECTRON_RUN_AS_NODE: '1' });
 });

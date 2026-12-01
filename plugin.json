@@ -1,8 +1,22 @@
 {
   "name": "agy-scratchpad",
   "displayName": "哈基随笔 · AGY Scratchpad",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "logo": "assets/logo.png",
+  "author": {
+    "name": "cishengfu",
+    "url": "https://github.com/cishengfu"
+  },
+  "homepage": "https://github.com/cishengfu/agy-scratchpad",
+  "repository": "https://github.com/cishengfu/agy-scratchpad",
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "scratchpad",
+    "markdown",
+    "mcp-app",
+    "notes"
+  ],
   "description": "哈基随笔（AGY Scratchpad）：Antigravity 零 Hook 侧边栏灵感与延后待办暂存本，支持影子置顶常驻折叠小抄（不计待办、对 AI 隐身）及与 agy-memory 的可选零耦合联动。",
   "suggestedPrompts": [
     "打开哈基随笔面板查看我暂存的延后待办",

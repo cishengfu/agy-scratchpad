@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "pluginRoot": ".",
+  "categories": ["writing-knowledge", "productivity"],
+  "tags": ["antigravity", "scratchpad", "markdown", "notes", "mcp-app"],
+  "platforms": ["win32", "darwin", "linux"],
+  "releaseAsset": "agy-scratchpad.tar.gz"
+}
