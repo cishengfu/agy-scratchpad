@@ -3,7 +3,7 @@
   <h1>哈基随笔 · AGY Scratchpad</h1>
   <p>专为 Google Antigravity 打造的零 Hook 侧边栏灵感与延后待办暂存本</p>
   <p>
-    <img src="https://img.shields.io/badge/version-v0.2.2-blue?style=flat-square" alt="version" />
+    <img src="https://img.shields.io/badge/version-v0.2.3-blue?style=flat-square" alt="version" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="license" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="node" />
     <img src="https://img.shields.io/badge/hooks-zero-purple?style=flat-square" alt="zero-hooks" />
@@ -17,7 +17,7 @@
 ## 核心特性
 
 - **零 Hook 零上下文负担**：不注册 `SessionStart` / `PreInvocation` / `Stop` 等任何 Hook，不主动往对话注入内容，完全不占 KV-Cache。
-- **侧边栏双栏 Markdown 编辑器**：点开左侧栏「插件 -> 哈基随笔」，即可浏览、搜索、状态筛选（待启动 / 讨论中 / 已转化 / 已归档）、普通置顶、Markdown 预览、自动探测本地 Antigravity 已注册工作区项目下拉选择，输入自动实时原子落盘。
+- **侧边栏双栏 Markdown 编辑器**：点开左侧栏「插件 -> 哈基随笔」，即可浏览、搜索、状态筛选（待启动 / 讨论中 / 已转化 / 已归档，空归档自动隐藏更清爽）、每条便签独立预览/编辑态、普通置顶、Markdown 预览、自动探测本地 Antigravity 已注册工作区项目下拉选择，输入自动实时原子落盘。
 - **影子置顶（个人常驻小抄）**：支持通过卡片右键将常用网址/速查小抄设为「影子置顶」——跨所有状态 Tab 常驻列表顶部且**每次打开默认折叠**零干扰（搜索命中自动展开），**彻底脱离待办计数**，且**AI 调用 `scratchpad_list` 默认跳过**以节省上下文 token。
 - **与 `agy-memory` 可选零耦合联动**：
   - 未安装 `agy-memory` 也可 100% 独立正常运行；
@@ -91,12 +91,12 @@ npm run install:plugin # 热更新到 ~/.gemini/config/plugins/agy-scratchpad（
 
 | 插件 | 仓库 | 核心定位 | 家族联动亮点 |
 | :--- | :--- | :--- | :--- |
-| **哈基秘书** | [`agy-memory`](https://github.com/cishengfu/agy-memory) | 跨工作区长期记忆、主题 `[[双链]]`、清醒梦体检与多端分片同步 | 记忆核心中枢：与随笔条件联动防走歪，为信使直聊提供只读摘要，被随身哈基米全量加密带走 |
-| **随身哈基米** | [`agy-pocket`](https://github.com/cishengfu/agy-pocket) | U 盘 AES-256-GCM 加密随身包、永久换机与借机零残留清痕还原 | 统一打包同步全家族插件、记忆库、随笔本与哨兵配置，并支持借机增量归巢合并 |
+| **哈基秘书** | [`agy-memory`](https://github.com/cishengfu/agy-memory) | 跨工作区长期记忆、主题 `[[双链]]`、L3 原话双册归档与清醒梦体检 | 记忆核心中枢：与随笔条件联动防走歪，为信使直聊提供只读摘要，被随身哈基米全量加密带走 |
+| **随身哈基米** | [`agy-pocket`](https://github.com/cishengfu/agy-pocket) | U 盘 AES-256-GCM 加密随身包、永久换机与借机零残留清痕还原 | 统一打包同步全家族插件、记忆库、随笔本、信使与哨兵配置，并支持借机增量归巢合并 |
 | **哈基随笔（当前项目）** | [`agy-scratchpad`](https://github.com/cishengfu/agy-scratchpad) | 零 Hook 侧边栏双栏 Markdown 暂存本与影子置顶常驻小抄 | 与哈基秘书条件性双写并只读探测墓碑自动清理，接收哈基信使一键转存情报 |
-| **哈基信使** | [`agy-pulse`](https://github.com/cishengfu/agy-pulse) | 零 Token 多源主动巡检（GitHub/RSS/本地Git/Gmail入箱）、永久侧边栏消息流与双模对话 | 消息流不占主会话上下文；哨兵式主动来信轻提醒；直聊只读参考记忆与随笔（跳过影子小抄），支持预览微调后转存随笔/秘书或双写互绑 |
-| **哈基的上下文哨兵** | [`agy-ctx-guard`](https://github.com/cishengfu/agy-ctx-guard) | 零依赖黄金舒适区双标尺 Token 水位监控与三档防降智提醒 | 高水位时自动探测本机是否安装哈基秘书，提示收口沉淀并无缝新开会话交接 |
-| **哈基的远视主义** | [`farsight`](https://github.com/cishengfu/farsight) | 轻量全局架构协作规则：先看终局、小步快跑、低成本顺手留门 | 配合哈基秘书沉淀架构决定，用哈基随笔承接显式标出的「暂缓项与预留门」 |
+| **哈基信使** | [`agy-pulse`](https://github.com/cishengfu/agy-pulse) | 零 Token 多源主动巡检（GitHub/RSS/B站收藏夹/本地Git/Gmail入箱）、永久侧边栏消息流与双模对话 | 消息流不占主会话上下文；仅限本轮来信轻提醒；支持 B 站收藏夹雷达与一键送学去重分流 |
+| **哈基哨兵** | [`agy-ctx-guard`](https://github.com/cishengfu/agy-ctx-guard) | 独立左侧栏哨戒控制台：黄金舒适区水位、只读 SQLite 多会话收件箱、客观交付回执与插件开销审计 | 高水位时自动探测本机是否安装哈基秘书，已安装时跳过冗余交接提示，直接无缝新开会话交接 |
+| **哈基的远视主义** | [`farsight`](https://github.com/cishengfu/farsight) | 轻量全局架构协作规则：先看终局、顺手留门、复核旧上限与排查必溯源全链路 | 配合哈基秘书沉淀架构决定，用哈基随笔承接显式标出的「暂缓项与预留门」 |
 
 ## License
 
