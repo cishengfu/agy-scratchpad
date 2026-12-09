@@ -7,16 +7,16 @@
       ],
       "tools": {
         "scratchpad_open": {
-          "eager": true
+          "eager": false
         },
         "scratchpad_add": {
-          "eager": true
+          "eager": false
         },
         "scratchpad_list": {
-          "eager": true
+          "eager": false
         },
         "scratchpad_update": {
-          "eager": true
+          "eager": false
         }
       }
     }

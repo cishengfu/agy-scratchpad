@@ -513,7 +513,8 @@ test('install: 安装文件结构、零 Hook 与不覆盖已有随笔', (t) => {
 
     const mcpConfig = JSON.parse(fs.readFileSync(path.join(res.targetDir, 'mcp_config.json'), 'utf8'));
     assert.equal(mcpConfig.mcpServers['agy-scratchpad'].env.AGY_SCRATCHPAD_HOME, tmpData);
-    assert.equal(mcpConfig.mcpServers['agy-scratchpad'].tools.scratchpad_open.eager, true);
+    assert.equal(mcpConfig.mcpServers['agy-scratchpad'].tools.scratchpad_open.eager, false);
+    assert.equal(mcpConfig.mcpServers['agy-scratchpad'].tools.scratchpad_add.eager, false);
 
     // 二次安装不得覆盖已有数据
     installPlugin({ targetDir: tmpPlugin, dataDir: tmpData });

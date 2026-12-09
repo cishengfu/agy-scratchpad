@@ -173,7 +173,7 @@ export function installPlugin(opts = {}) {
   const runtime = resolveNodeRuntime();
   const tools = { ...expectObject(own.tools) };
   for (const tool of ['scratchpad_open', 'scratchpad_add', 'scratchpad_list', 'scratchpad_update']) {
-    tools[tool] = { ...expectObject(tools[tool]), eager: true };
+    tools[tool] = { ...expectObject(tools[tool]), eager: false };
   }
   const nextEnv = { ...env, AGY_SCRATCHPAD_HOME: dataDir, ...runtime.mcpEnvExtra };
   if (!runtime.mcpEnvExtra.ELECTRON_RUN_AS_NODE) {
