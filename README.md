@@ -3,7 +3,7 @@
   <h1>哈基随笔 · AGY Scratchpad</h1>
   <p>专为 Google Antigravity 打造的零 Hook 侧边栏灵感与延后待办暂存本</p>
   <p>
-    <img src="https://img.shields.io/badge/version-v0.2.3-blue?style=flat-square" alt="version" />
+    <img src="https://img.shields.io/badge/version-v0.2.4-blue?style=flat-square" alt="version" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="license" />
     <img src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square" alt="node" />
     <img src="https://img.shields.io/badge/hooks-zero-purple?style=flat-square" alt="zero-hooks" />

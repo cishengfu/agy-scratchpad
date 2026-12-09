@@ -50,7 +50,7 @@ const state = {
   focusSyncTimer: null,
 };
 
-const app = new App({ name: 'agy-scratchpad', version: '0.2.0' }, {});
+const app = new App({ name: 'agy-scratchpad', version: '0.2.4' }, {});
 
 function escapeHtml(raw) {
   return String(raw ?? '')

@@ -1,6 +1,6 @@
 # 哈基随笔 · AGY Scratchpad 详细指南（原理、对照与大白话翻译）
 
-> 本文档面向所有 Google Antigravity 用户，介绍 **`agy-scratchpad`**（v0.2.3）的设计初衷、**装上与没装的实际差异**、零 Hook 与影子置顶机制，以及它如何与正式长期记忆 `agy-memory` 保持「各司其职、按需联动」。
+> 本文档面向所有 Google Antigravity 用户，介绍 **`agy-scratchpad`**（v0.2.4）的设计初衷、**装上与没装的实际差异**、零 Hook 与影子置顶机制，以及它如何与正式长期记忆 `agy-memory` 保持「各司其职、按需联动」。
 
 ---
 
