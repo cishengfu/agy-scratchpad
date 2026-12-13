@@ -4,7 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { readMemoryForgetStateMap, syncForgottenLinkedNotes } from '../lib/memory-link.mjs';
+import {
+  getMemoryLedgerFingerprint,
+  readMemoryForgetStateMap,
+  readMemoryLinkState,
+  syncForgottenLinkedNotes,
+} from '../lib/memory-link.mjs';
 import { createNote, getNote, updateNote } from '../lib/store.mjs';
 
 function fixture(t) {
@@ -140,4 +145,32 @@ test('a note relinked or an unforget shard published during a scan survives that
   assert.deepEqual(syncForgottenLinkedNotes(scratch, memory).pruned, []);
   assert.deepEqual(syncForgottenLinkedNotes(scratch, memory).pruned, []);
   assert.ok(getNote(scratch, note.id));
+});
+
+test('supersedes 链式追溯忽略已遗忘替代者、免疫环引用，且账本指纹仅随文件变化更新', t => {
+  const { memory, base, shards } = fixture(t);
+  assert.equal(getMemoryLedgerFingerprint(memory), 'empty');
+  rows(
+    base,
+    { id: 'mem-a', summary: 'V1', ts: '2026-12-01T00:00:00Z', forgotten: false },
+    { id: 'mem-b', summary: 'V2', ts: '2026-12-02T00:00:00Z', supersedes: 'mem-a', forgotten: false },
+    { id: 'mem-c', summary: 'V3', ts: '2026-12-03T00:00:00Z', supersedes: 'mem-b', forgotten: false },
+    { id: 'mem-d', summary: '保留旧版', ts: '2026-12-01T00:00:00Z', forgotten: false },
+    { id: 'mem-e', summary: '已遗忘的新版', ts: '2026-12-04T00:00:00Z', supersedes: 'mem-d', forgotten: true },
+    { id: 'mem-loop-1', summary: '环1', ts: '2026-12-01T00:00:00Z', supersedes: 'mem-loop-2', forgotten: false },
+    { id: 'mem-loop-2', summary: '环2', ts: '2026-12-02T00:00:00Z', supersedes: 'mem-loop-1', forgotten: false }
+  );
+  const fp1 = getMemoryLedgerFingerprint(memory);
+  assert.match(fp1, /^[a-f0-9]{16}$/);
+  assert.equal(getMemoryLedgerFingerprint(memory), fp1);
+
+  const linkState = readMemoryLinkState(memory);
+  assert.deepEqual(linkState.supersededBy.get('mem-a'), { id: 'mem-c', summary: 'V3' });
+  assert.deepEqual(linkState.supersededBy.get('mem-b'), { id: 'mem-c', summary: 'V3' });
+  assert.equal(linkState.supersededBy.get('mem-c'), undefined);
+  assert.equal(linkState.supersededBy.get('mem-d'), undefined, '已被遗忘的替代记忆不应触发提示');
+  assert.ok(linkState.supersededBy.get('mem-loop-1'));
+
+  rows(path.join(shards, 'd1.jsonl'), { id: 'mem-f', summary: '新增分片', ts: '2026-12-05T00:00:00Z', forgotten: false });
+  assert.notEqual(getMemoryLedgerFingerprint(memory), fp1);
 });

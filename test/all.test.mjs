@@ -321,7 +321,9 @@ test('mcp-server: JSON-RPC 端到端协议、侧边栏入口、UI 资源与工�
 
   try {
     const initRes = await rpc('initialize', { protocolVersion: '2024-11-05' });
+    const pluginMeta = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'plugin.json'), 'utf8'));
     assert.equal(initRes.result.serverInfo.name, 'agy-scratchpad');
+    assert.equal(initRes.result.serverInfo.version, pluginMeta.version);
     assert.ok(initRes.result.capabilities.resources);
 
     const listRes = await rpc('tools/list');
@@ -436,9 +438,16 @@ test('mcp-server: JSON-RPC 端到端协议、侧边栏入口、UI 资源与工�
     );
     assert.ok(shadowInSnap, '面板初始化快照应包含影子随笔以供跨 Tab 折叠条展示');
 
-    const byIdRes = await rpc('tools/call', {
+    const byIdBlocked = await rpc('tools/call', {
       name: 'scratchpad_list',
       arguments: { id: shadowInSnap.id },
+    });
+    assert.equal(byIdBlocked.result.isError, true, '单 ID 查询未显式传 includeShadow 时必须拦截影子随笔');
+    assert.doesNotMatch(byIdBlocked.result.content[0].text, /常驻小抄|example\.com/);
+
+    const byIdRes = await rpc('tools/call', {
+      name: 'scratchpad_list',
+      arguments: { id: shadowInSnap.id, includeShadow: true },
     });
     assert.match(byIdRes.result.content[0].text, /影子置顶（不计待办）/);
 
@@ -526,10 +535,13 @@ test('install: 安装文件结构、零 Hook 与不覆盖已有随笔', (t) => {
   }
 });
 
-test('ui: 构建后的单文件面板包含预期交互元素并移除顶栏置顶按钮', () => {
+test('ui: 构建后的单文件面板满足 100 KB 体积上限、无 zod 虚胖并包含预期交互元素', () => {
   const htmlPath = path.join(REPO_ROOT, 'ui', 'scratchpad.html');
   assert.ok(fs.existsSync(htmlPath), '应存在构建后的 ui/scratchpad.html');
   const html = fs.readFileSync(htmlPath, 'utf8');
+  const byteLen = Buffer.byteLength(html, 'utf8');
+  assert.ok(byteLen > 10 * 1024 && byteLen <= 100 * 1024, `ui/scratchpad.html 体积应 <= 100 KB，实测 ${(byteLen / 1024).toFixed(1)} KB`);
+  assert.equal(html.includes('ZodError'), false, '打包产物不得再捆绑 zod');
 
   assert.equal(html.includes('id="btn-pin"'), false, '右侧顶栏不应再包含置顶按钮 id="btn-pin"');
   assert.ok(html.includes('card-pin-btn'), '左侧卡片应包含右下角小置顶按钮样式与元素');
@@ -542,6 +554,9 @@ test('ui: 构建后的单文件面板包含预期交互元素并移除顶栏置�
   assert.ok(html.includes('context-menu-desc'), '应包含右键菜单影子置顶说明文案');
   assert.ok(html.includes('shadow-pill'), '应包含编辑器顶部影子置顶提示胶囊');
   assert.ok(html.includes('badge-link'), '应包含卡片联动角标样式与逻辑');
+  assert.ok(html.includes('badge-superseded'), '应包含卡片关联记忆更新轻提示徽章样式与逻辑');
+  assert.ok(html.includes('superseded-pill'), '应包含编辑器关联记忆更新轻提示胶囊样式与逻辑');
+  assert.ok(html.includes('archive-load-more'), '应包含归档按需分页加载按钮样式与逻辑');
   assert.ok(html.includes('link-pill'), '应包含编辑器联动胶囊样式');
   assert.ok(html.includes('btn-unlink-memory'), '应包含一键解除记忆关联按钮');
   assert.match(html, /statusFilter\s*:\s*['"]pending['"]/, '默认状态筛选应为待启动 pending');

@@ -4,7 +4,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const source = fs.readFileSync(new URL('../ui/src/app.js', import.meta.url), 'utf8')
-  .replace(/^import\s*\{[^}]+\}\s*from '@modelcontextprotocol\/ext-apps';/, '');
+  .replace(/^import\s*\{[^}]+\}\s*from\s*['"][^'"]+['"];/, '');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const snapshot = (notes, revision) => ({ notes, revision, counts: { all: notes.length, pending: notes.length }, workspaces: [] });
 function note(id, body) {
@@ -413,4 +413,84 @@ test('审计回归: 初始拉取失败后新建随笔成功，立即清除错误
   await tick();
   assert.ok(ui.nodes.get('note-title'));
   assert.ok(ui.nodes.get('note-body'));
+});
+
+test('归档按需分页加载与关联记忆 supersedes 轻提示徽章渲染', async () => {
+  const active = {
+    ...note('active-1', '活跃待办'),
+    linkedMemoryId: 'mem-old',
+    linkedMemorySuperseded: true,
+    linkedMemorySupersededBy: 'mem-new',
+    linkedMemorySupersededSummary: '已升级最高画质规范',
+  };
+  const arch1 = { ...note('arch-1', '归档第一页内容'), status: 'archived' };
+  const arch2 = { ...note('arch-2', '归档第二页内容'), status: 'archived' };
+  const calls = [];
+  const ui = await panel(
+    [active],
+    async (req) => {
+      calls.push(req);
+      if (req.name === 'scratchpad_ui_list' && req.arguments.status === 'archived') {
+        if (req.arguments.offset === 0) {
+          return {
+            structuredContent: {
+              notes: [arch1],
+              archivedPage: true,
+              archivedTotal: 2,
+              archivedHasMore: true,
+              total: 2,
+              hasMore: true,
+              counts: { all: 3, pending: 1, discussing: 0, done: 0, archived: 2, shadow: 0 },
+              workspaces: [],
+            },
+          };
+        }
+        return {
+          structuredContent: {
+            notes: [arch2],
+            archivedPage: true,
+            archivedTotal: 2,
+            archivedHasMore: false,
+            total: 2,
+            hasMore: false,
+            counts: { all: 3, pending: 1, discussing: 0, done: 0, archived: 2, shadow: 0 },
+            workspaces: [],
+          },
+        };
+      }
+      throw new Error(`Unexpected RPC: ${req.name}`);
+    },
+    {
+      snapshot: {
+        notes: [active],
+        revision: 'R-init',
+        counts: { all: 3, pending: 1, discussing: 0, done: 0, archived: 2, shadow: 0 },
+        workspaces: [],
+        archivedOmitted: true,
+        archivedTotal: 2,
+        archivedHasMore: true,
+      },
+    }
+  );
+
+  // 1. 卡片与编辑器均展示温和的「关联记忆已更新」轻提示徽章
+  assert.match(ui.nodes.get('note-list').html, /badge-superseded[^>]*>关联记忆已更新<\/span>/);
+  assert.match(ui.nodes.get('editor-pane').html, /superseded-pill[^>]*>关联记忆已更新<\/span>/);
+
+  // 2. 切到「已归档」Tab 自动按需拉取第一页，并展示加载更多按钮
+  await ui.selectTab('archived');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].arguments.status, 'archived');
+  assert.equal(calls[0].arguments.offset, 0);
+  assert.ok(ui.nodes.get('note-list').html.includes('归档第一页内容'));
+  assert.ok(ui.nodes.get('btn-load-more-archived'));
+
+  // 3. 点击「加载更多」追加第二页并自动收起分页按钮
+  await ui.nodes.get('btn-load-more-archived').fire('click');
+  await tick();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].arguments.offset, 1);
+  assert.ok(ui.nodes.get('note-list').html.includes('归档第一页内容'));
+  assert.ok(ui.nodes.get('note-list').html.includes('归档第二页内容'));
+  assert.equal(ui.nodes.get('btn-load-more-archived'), undefined);
 });

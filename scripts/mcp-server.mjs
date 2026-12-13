@@ -10,9 +10,11 @@ import {
   deleteNote,
   discoverAntigravityProjects,
   ensureStore,
+  getAntigravityProjectsDir,
   getDataDir,
   getNote,
   getNotesRevision,
+  getProjectsRevision,
   listNotes,
   mergeWorkspaces,
   normalizeLinkedMemoryId,
@@ -20,10 +22,18 @@ import {
   updateNote,
   withNotesLock,
 } from '../lib/store.mjs';
-import { readMemoryForgetStateMap, syncForgottenLinkedNotes } from '../lib/memory-link.mjs';
+import {
+  getMemoryDataDir,
+  getMemoryLedgerFingerprint,
+  readMemoryForgetStateMap,
+  readMemoryLinkState,
+  syncForgottenLinkedNotes,
+} from '../lib/memory-link.mjs';
 
 const APP_URI = 'ui://agy-scratchpad/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
+const ARCHIVE_PAGE_SIZE = 20;
+const MAX_UI_PAGE_SIZE = 100;
 const DEFAULT_APP_HTML_PATH = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../ui/scratchpad.html'
@@ -37,12 +47,17 @@ const STATUS_LABELS = {
 };
 
 const PKG_VERSION = (() => {
-  try {
-    const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    return pkg.version || '0.1.0';
-  } catch {
-    return '0.1.0';
+  for (const rel of ['../plugin.json', '../package.json']) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(new URL(rel, import.meta.url), 'utf8'));
+      if (typeof meta?.version === 'string' && meta.version.trim()) {
+        return meta.version.trim();
+      }
+    } catch {
+      // 安装目录仅包含 plugin.json，源码目录兼具两者；失败时顺次兜底
+    }
   }
+  return '0.1.0';
 })();
 
 /**
@@ -240,6 +255,9 @@ const TOOLS = [
         status: { type: 'string' },
         query: { type: 'string' },
         workspace: { type: 'string' },
+        includeArchived: { type: 'boolean', description: '是否包含已归档随笔，默认 false（主快照仅带活跃与影子条目）。' },
+        offset: { type: 'integer', description: '分页起始偏移量，默认 0。' },
+        limit: { type: 'integer', description: '单页返回条数（归档分页默认 20，最大 100）。' },
         ifNoneMatch: { type: 'string', description: '可选上次快照指纹，未变化时直接返回 unchanged。' },
       },
     },
@@ -351,18 +369,126 @@ function validateCall(name, args) {
   }
 }
 
-function viewRevision(dataDir, args, projects) {
+const projectsCache = { dir: '', rev: '', list: [] };
+const memoryCache = {
+  dir: '',
+  fp: '',
+  linkState: { notes: new Map(), supersededBy: new Map() },
+  prunedDir: '',
+  prunedFp: '',
+  prunedNotesRev: '',
+};
+
+function getCachedProjects() {
+  const dir = getAntigravityProjectsDir();
+  const rev = getProjectsRevision(dir);
+  if (rev !== 'err' && projectsCache.dir === dir && projectsCache.rev === rev) {
+    return projectsCache.list;
+  }
+  const list = discoverAntigravityProjects(dir);
+  projectsCache.dir = dir;
+  projectsCache.rev = rev;
+  projectsCache.list = list;
+  return list;
+}
+
+function getCachedMemoryLinkState() {
+  const dir = getMemoryDataDir();
+  const fp = getMemoryLedgerFingerprint(dir);
+  if (fp === 'empty') {
+    memoryCache.dir = dir;
+    memoryCache.fp = fp;
+    memoryCache.linkState = { notes: new Map(), supersededBy: new Map() };
+    return memoryCache.linkState;
+  }
+  if (fp !== 'err' && memoryCache.dir === dir && memoryCache.fp === fp) {
+    return memoryCache.linkState;
+  }
+  const linkState = readMemoryLinkState(dir);
+  memoryCache.dir = dir;
+  memoryCache.fp = fp;
+  memoryCache.linkState = linkState;
+  return linkState;
+}
+
+function syncMemoryIfChanged(dataDir) {
+  const memDir = getMemoryDataDir();
+  const fp = getMemoryLedgerFingerprint(memDir);
+  if (fp === 'empty') {
+    memoryCache.prunedDir = memDir;
+    memoryCache.prunedFp = fp;
+    return { pruned: [] };
+  }
+  const notesRev = getNotesRevision(dataDir);
+  if (
+    fp !== 'err' &&
+    memoryCache.prunedDir === memDir &&
+    memoryCache.prunedFp === fp &&
+    memoryCache.prunedNotesRev === notesRev
+  ) {
+    return { pruned: [] };
+  }
+  const res = syncForgottenLinkedNotes(dataDir, memDir);
+  if (fp !== 'err') {
+    memoryCache.prunedDir = memDir;
+    memoryCache.prunedFp = fp;
+    memoryCache.prunedNotesRev = getNotesRevision(dataDir);
+  }
+  return res;
+}
+
+function annotateNoteWithMemory(note, supersededBy) {
+  if (!note?.linkedMemoryId || !supersededBy?.size) return note;
+  const replacement = supersededBy.get(note.linkedMemoryId);
+  if (!replacement) return note;
+  return {
+    ...note,
+    linkedMemorySuperseded: true,
+    linkedMemorySupersededBy: replacement.id,
+    linkedMemorySupersededSummary: replacement.summary || '',
+  };
+}
+
+function annotateNotesWithMemory(notes, supersededBy) {
+  if (!Array.isArray(notes) || !notes.length || !supersededBy?.size) return notes;
+  return notes.map((note) => annotateNoteWithMemory(note, supersededBy));
+}
+
+function viewRevision(dataDir, args = {}) {
+  const notesRev = getNotesRevision(dataDir);
+  const projectsRev = getProjectsRevision(getAntigravityProjectsDir());
+  const memoryFp = getMemoryLedgerFingerprint(getMemoryDataDir());
+  const offset = Number.isSafeInteger(args.offset) && args.offset > 0 ? args.offset : 0;
+  const limit = Number.isSafeInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, MAX_UI_PAGE_SIZE) : 0;
   return createHash('sha256')
-    .update(JSON.stringify([getNotesRevision(dataDir), args.status || '', args.query || '', args.workspace || '', projects]))
+    .update(
+      JSON.stringify([
+        notesRev,
+        projectsRev,
+        memoryFp,
+        args.status || '',
+        args.query || '',
+        args.workspace || '',
+        Boolean(args.includeArchived),
+        offset,
+        limit,
+      ])
+    )
     .digest('hex')
     .slice(0, 16);
 }
+
+const WRITE_TOOLS = new Set(['scratchpad_add', 'scratchpad_update', 'scratchpad_ui_save', 'scratchpad_ui_delete']);
 
 function handleToolCall(name, args) {
   validateCall(name, args);
   const dataDir = getDataDir();
   ensureStore(dataDir);
-  return withNotesLock(dataDir, () => dispatchTool(dataDir, name, args));
+  // 仅对写操作持有跨进程写锁；纯查询与无锁指纹轮询绝不创建锁目录
+  if (WRITE_TOOLS.has(name)) {
+    return withNotesLock(dataDir, () => dispatchTool(dataDir, name, args));
+  }
+  return dispatchTool(dataDir, name, args);
 }
 
 function dispatchTool(dataDir, name, args) {
@@ -380,24 +506,63 @@ function dispatchTool(dataDir, name, args) {
   }
 
   if (name === 'scratchpad_open') {
-    const { pruned } = syncForgottenLinkedNotes(dataDir);
-    const projects = discoverAntigravityProjects();
-    const revision = viewRevision(dataDir, {}, projects);
-    const snap = listNotes(dataDir, { includeShadow: true });
-    snap.workspaces = mergeWorkspaces(snap.workspaces, projects);
-    snap.revision = revision;
+    const { pruned } = syncMemoryIfChanged(dataDir);
+    const projects = getCachedProjects();
+    const { supersededBy } = getCachedMemoryLinkState();
 
     const initialQuery = typeof args.query === 'string' ? args.query.trim() : '';
     const initialNoteId = typeof args.noteId === 'string' ? args.noteId.trim() : '';
+    let targetNote = null;
+    if (initialNoteId) {
+      try {
+        targetNote = getNote(dataDir, initialNoteId);
+      } catch {
+        targetNote = null;
+      }
+    }
+
     let initialStatus = 'pending';
     if (args.status === 'all' || VALID_STATUSES.includes(args.status)) {
       initialStatus = args.status;
-    } else if (initialNoteId) {
-      const targetNote = snap.notes.find((n) => n.id === initialNoteId);
-      if (targetNote && !targetNote.shadowPinned && VALID_STATUSES.includes(targetNote.status)) {
-        initialStatus = targetNote.status;
-      }
+    } else if (targetNote && !targetNote.shadowPinned && VALID_STATUSES.includes(targetNote.status)) {
+      initialStatus = targetNote.status;
     }
+
+    // 首屏快照默认仅带活跃条目与影子，归档改为面板按需分页加载以防撞 200 KB 上限
+    const activeSnap = listNotes(dataDir, { includeShadow: true, excludeArchived: true });
+    let snapNotes = [...activeSnap.notes];
+    let archivedLoaded = 0;
+    let archivedHasMore = activeSnap.counts.archived > 0;
+    let archivedOmitted = activeSnap.counts.archived > 0;
+
+    if (initialStatus === 'archived' && activeSnap.counts.archived > 0) {
+      const firstArchPage = listNotes(dataDir, {
+        status: 'archived',
+        includeShadow: false,
+        offset: 0,
+        limit: ARCHIVE_PAGE_SIZE,
+      });
+      snapNotes = [...snapNotes, ...firstArchPage.notes];
+      if (targetNote && targetNote.status === 'archived' && !targetNote.shadowPinned && !snapNotes.some((n) => n.id === targetNote.id)) {
+        snapNotes.push(targetNote);
+      }
+      archivedLoaded = firstArchPage.notes.length;
+      archivedHasMore = firstArchPage.hasMore;
+      archivedOmitted = firstArchPage.hasMore;
+    }
+
+    const snap = {
+      notes: annotateNotesWithMemory(snapNotes, supersededBy),
+      counts: activeSnap.counts,
+      workspaces: mergeWorkspaces(activeSnap.workspaces, projects),
+      dataDir,
+      revision: viewRevision(dataDir, {}),
+      archivedOmitted,
+      archivedTotal: activeSnap.counts.archived,
+      archivedLoaded,
+      archivedHasMore,
+      ...(pruned.length > 0 ? { prunedLinked: pruned } : {}),
+    };
 
     const snapBytes = Buffer.byteLength(JSON.stringify(snap), 'utf8');
     const structured = {
@@ -442,30 +607,31 @@ function dispatchTool(dataDir, name, args) {
   }
 
   if (name === 'scratchpad_list') {
-    const { pruned } = syncForgottenLinkedNotes(dataDir);
-    const prunedNotice =
-      pruned.length > 0 ? `\n（已自动同步删除 ${pruned.length} 条哈基秘书已遗忘的关联随笔。）` : '';
+    // 纯只读查询：严禁加写锁或触发删除副作用；单 ID 与列表共享同等影子隐私兜底
+    const includeShadow = Boolean(args.includeShadow);
+    const { supersededBy } = getCachedMemoryLinkState();
 
     if (typeof args.id === 'string' && args.id.trim()) {
       const note = getNote(dataDir, args.id.trim());
-      if (!note) {
-        return textResult(`未找到随笔。${prunedNotice}`, true);
+      if (!note || (note.shadowPinned && !includeShadow)) {
+        return textResult('未找到随笔。', true);
       }
       const statusText = note.shadowPinned
         ? '影子置顶（不计待办）'
         : `${STATUS_LABELS[note.status] || note.status}${note.pinned ? '｜已置顶' : ''}`;
+      const superseded = note.linkedMemoryId ? supersededBy.get(note.linkedMemoryId) : null;
+      const supersededHint = superseded ? `（关联记忆已更新 → ${superseded.id}）` : '';
       const header = [
         `[${note.id}] ${note.title}`,
-        `状态：${statusText}${note.workspace ? `｜项目：${note.workspace}` : ''}${note.linkedMemoryId ? `｜关联记忆：${note.linkedMemoryId}` : ''}`,
+        `状态：${statusText}${note.workspace ? `｜项目：${note.workspace}` : ''}${note.linkedMemoryId ? `｜关联记忆：${note.linkedMemoryId}${supersededHint}` : ''}`,
         note.tags.length ? `标签：${note.tags.join(', ')}` : '',
         `更新于：${note.updatedAt}`,
       ]
         .filter(Boolean)
         .join('\n');
-      return textResult(`${header}\n\n${note.body || '（暂无正文）'}${prunedNotice}`);
+      return textResult(`${header}\n\n${note.body || '（暂无正文）'}`);
     }
 
-    const includeShadow = Boolean(args.includeShadow);
     const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.min(args.limit, 50) : 20;
     const res = listNotes(dataDir, {
       status: args.status,
@@ -478,17 +644,18 @@ function dispatchTool(dataDir, name, args) {
     const shadowNote = includeShadow && res.counts.shadow > 0 ? `（含影子置顶 ${res.counts.shadow} 条）` : '';
     const header = `哈基随笔共 ${res.counts.all} 条（待启动 ${res.counts.pending} / 讨论中 ${res.counts.discussing} / 已转化 ${res.counts.done} / 已归档 ${res.counts.archived}）${shadowNote}，本次匹配 ${res.notes.length} 条：`;
     if (res.notes.length === 0) {
-      return textResult(`${header}\n（暂无匹配随笔）${prunedNotice}`);
+      return textResult(`${header}\n（暂无匹配随笔）`);
     }
     const lines = res.notes.map((n) => {
       const pin = n.shadowPinned ? '[影子置顶]' : n.pinned ? '[置顶]' : '';
       const ws = n.workspace ? `[${n.workspace}]` : '';
-      const link = n.linkedMemoryId ? `[🔗${n.linkedMemoryId}]` : '';
+      const isSuperseded = Boolean(n.linkedMemoryId && supersededBy.has(n.linkedMemoryId));
+      const link = n.linkedMemoryId ? `[🔗${n.linkedMemoryId}${isSuperseded ? '·记忆已更新' : ''}]` : '';
       const preview = (n.body || '').replace(/\s+/g, ' ').trim().slice(0, 72);
       const statusBadge = n.shadowPinned ? '' : `[${STATUS_LABELS[n.status] || n.status}]`;
       return `- ${pin}[${n.id}]${statusBadge}${ws}${link} ${n.title}${preview ? ` — ${preview}` : ''}`;
     });
-    return textResult(`${header}\n${lines.join('\n')}${prunedNotice}`);
+    return textResult(`${header}\n${lines.join('\n')}`);
   }
 
   if (name === 'scratchpad_update') {
@@ -518,22 +685,64 @@ function dispatchTool(dataDir, name, args) {
   }
 
   if (name === 'scratchpad_ui_list') {
-    const { pruned } = syncForgottenLinkedNotes(dataDir);
-    const projects = discoverAntigravityProjects();
-    const revision = viewRevision(dataDir, args, projects);
+    // 1. 无锁轻量指纹短路：仅 stat 目录/文件元数据，命中 ifNoneMatch 立刻返回（零写锁、零正文解析）
     const ifNoneMatch = typeof args.ifNoneMatch === 'string' ? args.ifNoneMatch.trim() : '';
-    if (pruned.length === 0 && ifNoneMatch && ifNoneMatch === revision) {
-      const unchanged = { unchanged: true, revision };
+    const fastRevision = viewRevision(dataDir, args);
+    if (ifNoneMatch && ifNoneMatch === fastRevision) {
+      const unchanged = { unchanged: true, revision: fastRevision };
       return appResult(JSON.stringify(unchanged), unchanged);
     }
+
+    // 2. 指纹未命中：仅在记忆账本或笔记有变动时才检查遗忘清理
+    const { pruned } = syncMemoryIfChanged(dataDir);
+    const projects = getCachedProjects();
+    const { supersededBy } = getCachedMemoryLinkState();
+    const revision = pruned.length > 0 ? viewRevision(dataDir, args) : fastRevision;
+
+    const isArchivedQuery = args.status === 'archived';
+    const hasSearchQuery = typeof args.query === 'string' && args.query.trim().length > 0;
+    const offset = Number.isSafeInteger(args.offset) && args.offset > 0 ? args.offset : 0;
+    const rawLimit = Number.isSafeInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, MAX_UI_PAGE_SIZE) : 0;
+
+    if (isArchivedQuery) {
+      const limit = rawLimit || ARCHIVE_PAGE_SIZE;
+      const snap = listNotes(dataDir, {
+        status: 'archived',
+        query: args.query,
+        workspace: args.workspace,
+        includeShadow: false,
+        offset,
+        limit,
+      });
+      snap.notes = annotateNotesWithMemory(snap.notes, supersededBy);
+      snap.workspaces = mergeWorkspaces(snap.workspaces, projects);
+      snap.revision = revision;
+      snap.archivedPage = true;
+      snap.offset = offset;
+      snap.limit = limit;
+      snap.archivedTotal = snap.total;
+      snap.archivedHasMore = snap.hasMore;
+      if (pruned.length > 0) snap.prunedLinked = pruned;
+      return appResult(JSON.stringify(snap), snap);
+    }
+
+    // 主列表默认省略 archived（除非显式 includeArchived=true 或带关键词检索）
+    const excludeArchived = args.includeArchived !== true && !hasSearchQuery;
     const snap = listNotes(dataDir, {
       status: args.status,
       query: args.query,
       workspace: args.workspace,
       includeShadow: true,
+      excludeArchived,
+      ...(offset > 0 ? { offset } : {}),
+      ...(rawLimit > 0 ? { limit: rawLimit } : {}),
     });
+    snap.notes = annotateNotesWithMemory(snap.notes, supersededBy);
     snap.workspaces = mergeWorkspaces(snap.workspaces, projects);
     snap.revision = revision;
+    snap.archivedOmitted = excludeArchived && snap.counts.archived > 0;
+    snap.archivedTotal = snap.counts.archived;
+    snap.archivedHasMore = snap.archivedOmitted;
     if (pruned.length > 0) {
       snap.prunedLinked = pruned;
     }
@@ -581,20 +790,26 @@ function dispatchTool(dataDir, name, args) {
           linkedMemoryId: args.linkedMemoryId || '',
           source: args.source || 'user',
         });
-    const meta = listNotes(dataDir, { includeShadow: true });
-    const projects = discoverAntigravityProjects();
+    const meta = listNotes(dataDir, { includeShadow: true, excludeArchived: true });
+    const projects = getCachedProjects();
+    const { supersededBy } = getCachedMemoryLinkState();
     const workspaces = mergeWorkspaces(meta.workspaces, projects);
-    const payload = { note, counts: meta.counts, workspaces, revision: viewRevision(dataDir, {}, projects) };
+    const payload = {
+      note: annotateNoteWithMemory(note, supersededBy),
+      counts: meta.counts,
+      workspaces,
+      revision: viewRevision(dataDir, {}),
+    };
     return appResult(JSON.stringify(payload), payload);
   }
 
   if (name === 'scratchpad_ui_delete') {
     const id = typeof args.id === 'string' ? args.id.trim() : '';
     const deleted = id ? deleteNote(dataDir, id) : false;
-    const meta = listNotes(dataDir, { includeShadow: true });
-    const projects = discoverAntigravityProjects();
+    const meta = listNotes(dataDir, { includeShadow: true, excludeArchived: true });
+    const projects = getCachedProjects();
     const workspaces = mergeWorkspaces(meta.workspaces, projects);
-    const payload = { deleted, id, counts: meta.counts, workspaces, revision: viewRevision(dataDir, {}, projects) };
+    const payload = { deleted, id, counts: meta.counts, workspaces, revision: viewRevision(dataDir, {}) };
     return appResult(JSON.stringify(payload), payload);
   }
 

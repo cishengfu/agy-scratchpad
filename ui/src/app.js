@@ -2,7 +2,9 @@ import {
   App,
   applyDocumentTheme,
   applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
+} from './mcp-bridge.js';
+
+const ARCHIVE_PAGE_SIZE = 20;
 
 const STATUS_TABS = [
   { id: 'all', label: '全部' },
@@ -48,6 +50,13 @@ const state = {
   autoSyncInFlight: false,
   autoSyncTimer: null,
   focusSyncTimer: null,
+  archivedOmitted: false,
+  archivedHasMore: false,
+  archivedTotal: 0,
+  archivedLoading: false,
+  archivedLoadedQuery: '',
+  archivedStale: false,
+  searchTimer: null,
 };
 
 const app = new App({ name: 'agy-scratchpad', version: '0.2.4' }, {});
@@ -181,9 +190,21 @@ function sortNotesInPlace() {
 
 function parseTagsInput(raw) {
   return String(raw ?? '')
-    .split(/[,，]/)
+    .split(/[,，、]/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+function getLoadedArchivedCount() {
+  return state.notes.filter((n) => !n.shadowPinned && n.status === 'archived').length;
+}
+
+function needsArchivedLoad() {
+  const total = getArchivedCount();
+  if (total <= 0) return false;
+  if (state.archivedStale) return true;
+  if (!state.archivedOmitted && !state.archivedHasMore) return false;
+  return getLoadedArchivedCount() < total;
 }
 
 /**
@@ -291,6 +312,23 @@ function applySnapshot(snap, protectFocus = false) {
   const keep = new Set(dirtyFields.keys());
   if (protectFocus && editorFocused() && state.selectedId) keep.add(state.selectedId);
   const incoming = new Map(snap.notes.map((n) => [n.id, n]));
+
+  // 若主快照省略了 archived 条目，保留本地已分页加载的归档随笔，避免轮询清空归档视图
+  const incomingArchivedCount = Number.isSafeInteger(snap.counts?.archived) ? snap.counts.archived : getArchivedCount();
+  if (snap.archivedOmitted && incomingArchivedCount > 0) {
+    for (const [id, note] of local) {
+      if (!note.shadowPinned && note.status === 'archived' && !incoming.has(id)) {
+        incoming.set(id, note);
+      }
+    }
+    if (
+      (state.counts.archived !== undefined && snap.counts?.archived !== state.counts.archived) ||
+      (state.lastRevision && snap.revision && state.lastRevision !== snap.revision)
+    ) {
+      state.archivedStale = true;
+    }
+  }
+
   let skippedCurrent = false;
   for (const [id, note] of local) {
     if (keep.has(id)) {
@@ -302,6 +340,17 @@ function applySnapshot(snap, protectFocus = false) {
   sortNotesInPlace();
   if (snap.counts) state.counts = snap.counts;
   if (Array.isArray(snap.workspaces)) state.workspaces = snap.workspaces;
+  if (snap.archivedOmitted) {
+    state.archivedTotal = Number.isSafeInteger(snap.archivedTotal) ? snap.archivedTotal : getArchivedCount();
+    const loadedArch = getLoadedArchivedCount();
+    state.archivedHasMore = loadedArch < state.archivedTotal;
+    state.archivedOmitted = state.archivedHasMore;
+  } else {
+    state.archivedOmitted = false;
+    state.archivedHasMore = Boolean(snap.archivedHasMore);
+    state.archivedTotal = Number.isSafeInteger(snap.archivedTotal) ? snap.archivedTotal : getArchivedCount();
+    state.archivedStale = false;
+  }
   state.lastRevision = skippedCurrent ? '' : snap.revision || '';
   state.loading = false;
   state.error = '';
@@ -320,6 +369,64 @@ function applySnapshot(snap, protectFocus = false) {
     renderNoteList();
   } else {
     renderAll();
+  }
+}
+
+async function loadArchivedPage(offset = 0, append = false) {
+  if (state.archivedLoading) return;
+  state.archivedLoading = true;
+  renderNoteList();
+  const q = state.query.trim();
+  try {
+    const args = {
+      status: 'archived',
+      offset,
+      limit: ARCHIVE_PAGE_SIZE,
+      ...(q ? { query: q } : {}),
+    };
+    const payload = await callUi('scratchpad_ui_list', args);
+    const keep = new Set(dirtyFields.keys());
+    if (editorFocused() && state.selectedId) keep.add(state.selectedId);
+    const nextNotes = append
+      ? [...state.notes]
+      : state.notes.filter((n) => n.shadowPinned || n.status !== 'archived' || keep.has(n.id));
+    const existingIds = new Set(nextNotes.map((n) => n.id));
+    for (const item of payload.notes || []) {
+      if (keep.has(item.id)) continue;
+      if (existingIds.has(item.id)) {
+        const idx = nextNotes.findIndex((n) => n.id === item.id);
+        if (idx >= 0) nextNotes[idx] = item;
+      } else {
+        nextNotes.push(item);
+        existingIds.add(item.id);
+      }
+    }
+    state.notes = nextNotes;
+    sortNotesInPlace();
+    if (payload.counts) state.counts = payload.counts;
+    if (Array.isArray(payload.workspaces)) state.workspaces = payload.workspaces;
+    state.archivedTotal = Number.isSafeInteger(payload.archivedTotal)
+      ? payload.archivedTotal
+      : Number.isSafeInteger(payload.total)
+        ? payload.total
+        : getArchivedCount();
+    state.archivedHasMore = Boolean(payload.archivedHasMore ?? payload.hasMore);
+    state.archivedOmitted = state.archivedHasMore;
+    state.archivedLoadedQuery = q;
+    state.archivedStale = false;
+    reconcileStatusFilter();
+    if (!getSelectedNote() && state.statusFilter === 'archived') {
+      state.selectedId = getFilteredRegularNotes()[0]?.id || '';
+    }
+    notifyPrunedLinked(payload.prunedLinked);
+  } catch (err) {
+    showToast(err?.message || '加载已归档随笔失败，请重试。');
+  } finally {
+    state.archivedLoading = false;
+    renderTopbarSub();
+    renderStatusTabs();
+    renderNoteList();
+    renderEditor();
   }
 }
 
@@ -694,6 +801,13 @@ function mountShell() {
   document.getElementById('search-input').addEventListener('input', (e) => {
     state.query = e.target.value;
     renderNoteList();
+    if (state.statusFilter === 'archived' && (state.archivedOmitted || state.archivedHasMore || state.archivedLoadedQuery)) {
+      if (state.searchTimer) clearTimeout(state.searchTimer);
+      state.searchTimer = setTimeout(() => {
+        state.searchTimer = null;
+        if (state.statusFilter === 'archived') loadArchivedPage(0, false);
+      }, 280);
+    }
   });
 
   document.getElementById('note-list').addEventListener('scroll', () => {
@@ -769,6 +883,12 @@ function renderStatusTabs() {
       state.statusFilter = btn.dataset.status || 'all';
       renderStatusTabs();
       renderNoteList();
+      if (
+        state.statusFilter === 'archived' &&
+        (needsArchivedLoad() || (state.archivedLoadedQuery && state.query.trim() !== state.archivedLoadedQuery))
+      ) {
+        loadArchivedPage(0, false);
+      }
     });
   });
 }
@@ -781,6 +901,13 @@ function buildNoteCardHtml(n, isShadowCard = false) {
   const linkBadge = n.linkedMemoryId
     ? `<span class="badge badge-link" title="已与哈基秘书记忆 ${escapeHtml(n.linkedMemoryId)} 联动（哈基秘书遗忘后将自动同步删除）">🔗 哈基秘书</span>`
     : '';
+  const supersededTip = n.linkedMemorySuperseded
+    ? `关联记忆 ${n.linkedMemoryId} 已被新记忆 ${n.linkedMemorySupersededBy || ''} 替代${n.linkedMemorySupersededSummary ? '：' + n.linkedMemorySupersededSummary : ''}（只读提示，未自动改写随笔）`
+    : '';
+  const supersededBadge =
+    n.linkedMemoryId && n.linkedMemorySuperseded
+      ? `<span class="badge badge-superseded" title="${escapeHtml(supersededTip)}">关联记忆已更新</span>`
+      : '';
   const sourceBadge = n.source === 'ai' ? '<span>AI整理</span>' : '<span>手写</span>';
 
   const headRight = isShadowCard
@@ -802,6 +929,7 @@ function buildNoteCardHtml(n, isShadowCard = false) {
         <div class="note-card-meta-left">
           ${wsBadge}
           ${linkBadge}
+          ${supersededBadge}
           ${sourceBadge}
           <span>${escapeHtml(formatShortTime(n.updatedAt))}</span>
         </div>
@@ -828,7 +956,11 @@ function renderNoteList() {
   const showShadowDrawer = allShadows.length > 0 && (!hasQuery || visibleShadows.length > 0);
   const isShadowExpanded = state.shadowExpanded || (hasQuery && visibleShadows.length > 0);
 
-  if (!showShadowDrawer && visibleRegular.length === 0) {
+  const showArchiveHint =
+    (state.statusFilter === 'archived' && (state.archivedLoading || state.archivedHasMore || needsArchivedLoad())) ||
+    (state.statusFilter === 'all' && needsArchivedLoad());
+
+  if (!showShadowDrawer && visibleRegular.length === 0 && !showArchiveHint) {
     el.innerHTML =
       '<div class="empty-state">暂无匹配随笔<br/>点击右上角「+ 新建随笔」或直接在对话中让我帮你总结记入。</div>';
     return;
@@ -864,13 +996,49 @@ function renderNoteList() {
 
   if (visibleRegular.length > 0) {
     parts.push(visibleRegular.map((n) => buildNoteCardHtml(n, false)).join(''));
+  } else if (state.statusFilter === 'archived' && state.archivedLoading) {
+    parts.push('<div class="empty-state empty-state-compact">正在按需加载已归档随笔...</div>');
   } else {
     const emptyText =
       hasQuery || state.statusFilter !== 'all' ? '当前筛选下暂无常规随笔' : '暂无常规随笔，可点击右上角「+ 新建随笔」';
     parts.push(`<div class="empty-state empty-state-compact">${emptyText}</div>`);
   }
 
+  if (state.statusFilter === 'archived' && (state.archivedHasMore || needsArchivedLoad())) {
+    const loadedCount = getLoadedArchivedCount();
+    const totalCount = state.archivedTotal || getArchivedCount();
+    const label = state.archivedLoading
+      ? '加载中...'
+      : loadedCount === 0
+        ? `按需加载已归档（共 ${totalCount} 条）`
+        : `加载更多已归档（已加载 ${loadedCount} / ${totalCount}）`;
+    parts.push(`
+      <div class="archive-pager">
+        <button type="button" class="btn archive-load-more" id="btn-load-more-archived" ${state.archivedLoading ? 'disabled' : ''}>${escapeHtml(label)}</button>
+      </div>
+    `);
+  } else if (state.statusFilter === 'all' && needsArchivedLoad()) {
+    const unloaded = Math.max(0, getArchivedCount() - getLoadedArchivedCount());
+    if (unloaded > 0) {
+      parts.push(`
+        <div class="archive-pager">
+          <button type="button" class="btn archive-load-more" id="btn-load-more-archived" ${state.archivedLoading ? 'disabled' : ''}>
+            ${state.archivedLoading ? '加载中...' : `展开已归档随笔（另有 ${unloaded} 条未加载）`}
+          </button>
+        </div>
+      `);
+    }
+  }
+
   el.innerHTML = parts.join('');
+
+  const loadMoreBtn = document.getElementById('btn-load-more-archived');
+  if (loadMoreBtn) {
+    loadMoreBtn.addEventListener('click', () => {
+      const nextOffset = getLoadedArchivedCount();
+      loadArchivedPage(nextOffset, nextOffset > 0);
+    });
+  }
 
   const shadowToggleBtn = document.getElementById('btn-shadow-toggle');
   if (shadowToggleBtn) {
@@ -1141,6 +1309,13 @@ function renderEditor() {
         </span>
       `
     : '';
+  const supersededEditorTip = note.linkedMemorySuperseded
+    ? `关联记忆 ${note.linkedMemoryId} 已被新记忆 ${note.linkedMemorySupersededBy || ''} 替代${note.linkedMemorySupersededSummary ? '：' + note.linkedMemorySupersededSummary : ''}（只读提示，未自动改写随笔）`
+    : '';
+  const supersededPillHtml =
+    note.linkedMemoryId && note.linkedMemorySuperseded
+      ? `<span class="superseded-pill" title="${escapeHtml(supersededEditorTip)}">关联记忆已更新</span>`
+      : '';
   const statusControlHtml = note.shadowPinned
     ? `
         <span class="shadow-pill" title="影子置顶：跨状态常驻折叠小抄，不计入待办进度，且 AI 列表检索默认跳过">👻 影子置顶 · 不计待办 · AI 隐身</span>
@@ -1189,6 +1364,7 @@ function renderEditor() {
       <div class="toolbar-group">
         ${statusControlHtml}
         ${linkPillHtml}
+        ${supersededPillHtml}
         <button type="button" class="btn ${editing ? 'btn-active' : 'btn-primary'}" id="btn-edit-mode" title="${editing ? '保存并切换为 Markdown 预览 (Ctrl+Enter)' : '进入编辑模式修改内容'}">${editing ? '完成编辑' : '编辑'}</button>
         <button type="button" class="btn" id="btn-copy">复制 Markdown</button>
         ${sendBtn}
@@ -1383,7 +1559,10 @@ async function bootstrap() {
     if (first && safeToNavigate && warm) {
       ++readEpoch;
       applySnapshot(warm);
-      notifyPrunedLinked(payload.prunedLinked);
+      notifyPrunedLinked(warm.prunedLinked || payload.prunedLinked);
+      if (state.statusFilter === 'archived' && needsArchivedLoad()) {
+        loadArchivedPage(0, false);
+      }
       return;
     }
     fetchList(false);
@@ -1403,6 +1582,10 @@ async function bootstrap() {
     if (state.focusSyncTimer) {
       clearTimeout(state.focusSyncTimer);
       state.focusSyncTimer = null;
+    }
+    if (state.searchTimer) {
+      clearTimeout(state.searchTimer);
+      state.searchTimer = null;
     }
   };
   const scheduleFocusSync = () => {

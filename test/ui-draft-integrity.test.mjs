@@ -4,7 +4,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const entry = fs.readFileSync(new URL('../ui/src/app.js', import.meta.url), 'utf8')
-  .replace(/^import\s*\{[^}]+\}\s*from '@modelcontextprotocol\/ext-apps';/, '');
+  .replace(/^import\s*\{[^}]+\}\s*from\s*['"][^'"]+['"];/, '');
 
 function editorHarness() {
   const controls = new Map();
