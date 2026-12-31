@@ -14,14 +14,28 @@ function fixture(t) {
   const data = path.join(root, 'data'), memory = path.join(root, 'memory'), projects = path.join(root, 'projects');
   fs.mkdirSync(memory);
   fs.mkdirSync(projects);
-  function lines(input) {
-    const p = spawnSync(process.execPath, [server], {
+  function lines(input, busyFile) {
+    // 仅让指定文件第一次读报忙，实际写入、删除、后续读取和 RPC 仍走生产代码。
+    const preload = `
+      import fs from 'node:fs';
+      const read = fs.readFileSync;
+      fs.readFileSync = (file, ...args) => {
+        if (file === ${JSON.stringify(busyFile)}) {
+          fs.readFileSync = read;
+          process.stderr.write('EBUSY');
+          throw Object.assign(new Error('fixture'), { code: 'EBUSY' });
+        }
+        return read(file, ...args);
+      };`;
+    const argv = busyFile ? ['--import', 'data:text/javascript,' + encodeURIComponent(preload), server] : [server];
+    const p = spawnSync(process.execPath, argv, {
       input, encoding: 'utf8', timeout: 10000, maxBuffer: 4 * 1024 * 1024,
       env: { ...process.env, NODE_OPTIONS: '', PATH: root, HOME: root, USERPROFILE: root,
         AGY_SCRATCHPAD_HOME: data, AGY_MEMORY_HOME: memory, AGY_PROJECTS_DIR: projects },
     });
     assert.ifError(p.error);
     assert.equal(p.status, 0, p.stderr);
+    if (busyFile) assert.equal(p.stderr, 'EBUSY');
     return { messages: p.stdout.trim().split('\n').map(line => JSON.parse(line)), stderr: p.stderr };
   }
   function call(name, args = {}) {
@@ -36,6 +50,95 @@ function fixture(t) {
   }
   return { data, projects, call, forget, lines };
 }
+
+test('R4-08 删除只接受确认时的版本，连续更新后旧版不得删，旧调用仍可省略版本', t => {
+  const f = fixture(t);
+  const { id, updatedAt } = createNote(f.data, { body: '第一版' });
+  t.mock.method(Date, 'now', () => Date.parse(updatedAt));
+  const second = updateNote(f.data, id, { appendBody: '继续补充' });
+  const third = updateNote(f.data, id, { title: '最终标题' });
+  assert.equal(new Set([updatedAt, second.updatedAt, third.updatedAt]).size, 3);
+  for (const expectedUpdatedAt of [updatedAt, second.updatedAt, '']) {
+    const result = f.call('scratchpad_ui_delete', { id, expectedUpdatedAt });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /刷新/);
+    assert.deepEqual(getNote(f.data, id), third);
+  }
+  assert.equal(f.call('scratchpad_ui_delete', { id, expectedUpdatedAt: 1 }).isError, true);
+  assert.equal(f.call('scratchpad_ui_delete', { id, expectedUpdatedAt: third.updatedAt }).structuredContent.deleted, true);
+  assert.equal(getNote(f.data, id), null);
+  const legacy = createNote(f.data);
+  assert.equal(f.call('scratchpad_ui_delete', { id: legacy.id }).structuredContent.deleted, true);
+});
+
+test('R4-09 过期普通置顶不能揭开影子，反向切换也核一对旧值，明确转换仍可用', t => {
+  const f = fixture(t);
+  const { id } = createNote(f.data, { title: '影子卡', status: 'discussing' });
+  const plain = { pinned: false, shadowPinned: false };
+  const shadow = { pinned: false, shadowPinned: true };
+  const pin = { pinned: true, shadowPinned: false };
+  const save = (next, expectedFields) => f.call('scratchpad_ui_save', { id, ...next, expectedFields });
+  f.call('scratchpad_update', { id, shadowPinned: true });
+  for (const base of [plain, { pinned: false }, undefined]) {
+    assert.equal(save(pin, base).isError, true);
+    assert.equal(getNote(f.data, id).shadowPinned, true);
+    assert.equal(f.call('scratchpad_list', { id }).isError, true);
+  }
+  assert.equal(save(pin, shadow).structuredContent.note.pinned, true);
+  assert.equal(save(shadow, plain).isError, true);
+  assert.equal(getNote(f.data, id).pinned, true);
+  const switched = save(shadow, pin).structuredContent.note;
+  assert.deepEqual([switched.pinned, switched.shadowPinned, switched.status], [false, true, 'discussing']);
+});
+
+const frame = (id, name, args = {}) =>
+  JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }) + '\n';
+
+test('R4-10 新建、修改、删除落盘后旁卡读忙，仍返回提交回执，真正的冲突仍报错', t => {
+  const f = fixture(t);
+  createNote(f.data, { id: 'busy', body: '不相关' });
+  const busy = path.join(f.data, 'notes', 'busy.md');
+  function commit(name, args) {
+    const { messages } = f.lines(frame(1, name, args) + frame(2, 'scratchpad_ui_list'), busy);
+    const [write, refresh] = messages.map(m => m.result);
+    assert.equal(write.isError, undefined);
+    assert.equal(write.structuredContent.counts, null);
+    assert.equal(refresh.structuredContent.counts.all, name === 'scratchpad_ui_delete' ? 1 : 2);
+    return write.structuredContent;
+  }
+  const { note } = commit('scratchpad_ui_save', { body: '初稿' });
+  assert.ok(note.id);
+  assert.deepEqual(getNote(f.data, note.id), note);
+  const saved = commit('scratchpad_ui_save', { id: note.id, body: '修改稿', expectedFields: { body: '初稿' } });
+  assert.equal(saved.note.body, '修改稿');
+  assert.deepEqual(getNote(f.data, note.id), saved.note);
+  assert.equal(f.call('scratchpad_ui_save', { id: note.id, body: '冲突稿', expectedFields: { body: '初稿' } }).isError, true);
+  const removed = commit('scratchpad_ui_delete', { id: note.id, expectedUpdatedAt: saved.note.updatedAt });
+  assert.equal(removed.deleted, true);
+  assert.equal(removed.id, note.id);
+  assert.equal(getNote(f.data, note.id), null);
+});
+
+test('R4-11 读取账本一次忙，同进程同指纹的轮询仍重试，成功后恢复 unchanged', t => {
+  const f = fixture(t);
+  f.forget('linked');
+  const emptyRevision = f.call('scratchpad_ui_list').structuredContent.revision;
+  const n = createNote(f.data, { linkedMemoryId: 'linked' });
+  const ledger = path.join(path.dirname(f.data), 'memory', 'memories.jsonl');
+  const open = frame(1, 'scratchpad_open');
+  const warm = msg => msg.result._meta['agy-scratchpad/initialSnapshot'];
+  const initial = warm(f.lines(open, ledger).messages[0]);
+  assert.equal(initial.notes[0].id, n.id);
+  const poll = frame(2, 'scratchpad_ui_list', { ifNoneMatch: initial.revision });
+  const afterRecovery = frame(3, 'scratchpad_ui_list', { ifNoneMatch: emptyRevision });
+  const [first, next, again] = f.lines(open + poll + afterRecovery, ledger).messages;
+  assert.equal(warm(first).notes[0].id, n.id);
+  assert.equal(warm(first).revision, initial.revision);
+  assert.deepEqual(next.result.structuredContent.prunedLinked?.map(item => item.id), [n.id]);
+  assert.equal(next.result.structuredContent.notes.length, 0);
+  assert.deepEqual(again.result.structuredContent, { unchanged: true, revision: emptyRevision });
+  assert.equal(getNote(f.data, n.id), null);
+});
 
 test('影子只在面板或明确授权读取中返回，单 ID 查询默认拦截，只读列表无删文件副作用', t => {
   const f = fixture(t);

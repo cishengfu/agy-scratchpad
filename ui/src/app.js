@@ -33,9 +33,9 @@ const state = {
   shadowExpanded: false,
   editingNoteIds: new Set(),
   newlyCreatedEditIds: new Set(),
-  confirmDeleteId: '',
+  confirmDelete: null,
   loading: true,
-  saveHint: '',
+  saveStates: new Map(),
   error: '',
   canSendMessage: false,
   hydratedFromToolResult: false,
@@ -334,6 +334,8 @@ function applySnapshot(snap, protectFocus = false) {
     if (keep.has(id)) {
       if (JSON.stringify(incoming.get(id)) !== JSON.stringify(note)) skippedCurrent = true;
       incoming.set(id, note);
+    } else if (incoming.get(id)?.updatedAt !== note.updatedAt) {
+      state.saveStates.delete(id);
     }
   }
   state.notes = [...incoming.values()];
@@ -358,8 +360,7 @@ function applySnapshot(snap, protectFocus = false) {
   const previousId = state.selectedId;
   if (!getSelectedNote()) {
     state.selectedId = getFilteredRegularNotes()[0]?.id || state.notes.find((n) => !n.shadowPinned)?.id || '';
-    state.saveHint = dirtyFields.has(state.selectedId) ? '待保存...' : '';
-    state.confirmDeleteId = '';
+    state.confirmDelete = null;
     state.wsDropdownOpen = false;
   }
   if (getSelectedNote()?.shadowPinned) state.shadowExpanded = true;
@@ -513,19 +514,21 @@ function clearSaveTimer() {
 }
 
 async function drainSaves() {
-  const failed = new Set();
+  let ok = true;
   while (dirtyFields.size) {
-    const id = [...dirtyFields.keys()].find(key => !failed.has(key));
+    // 已失败的稿件等本卡再编辑、主动重试或关闭前刷盘，切卡不重发。
+    const id = [...dirtyFields.keys()].find(key => state.saveStates.get(key)?.phase !== 'failed');
     if (!id) break;
     const note = state.notes.find((n) => n.id === id);
     if (!note) {
       dirtyFields.delete(id);
+      state.saveStates.delete(id);
       continue;
     }
     const edits = dirtyFields.get(id);
     const sent = { ...edits.values };
     const expectedFields = { ...edits.original };
-    if (id === state.selectedId) updateSaveHint('保存中...');
+    setSaveState(id, 'saving');
     invalidateSnapshot();
     try {
       const payload = await callUi('scratchpad_ui_save', { id, ...sent, expectedFields });
@@ -542,7 +545,11 @@ async function drainSaves() {
       }
       Object.assign(note, payload.note, edits.values);
       const saved = !Object.keys(edits.values).length;
-      if (saved) dirtyFields.delete(id);
+      if (saved) {
+        dirtyFields.delete(id);
+        setSaveState(id, 'saved', payload.note.updatedAt);
+      }
+      if (sent.shadowPinned && note.shadowPinned) state.shadowExpanded = true;
       if (payload.counts) state.counts = payload.counts;
       if (payload.workspaces) state.workspaces = payload.workspaces;
       reconcileStatusFilter();
@@ -551,17 +558,28 @@ async function drainSaves() {
       renderTopbarSub();
       renderStatusTabs();
       renderNoteList();
-      if (saved && id === state.selectedId) {
-        updateSaveHint(`已自动保存 ${formatShortTime(payload.note.updatedAt)}`);
-      }
     } catch (err) {
       invalidateSnapshot();
-      if (id === state.selectedId) updateSaveHint('保存失败（草稿已保留）');
+      ok = false;
+      if (Object.hasOwn(sent, 'pinned')) {
+        // 未确认的置顶不进入本地卡片，也不跟随后续正文一起重发。
+        for (const key of ['pinned', 'shadowPinned']) {
+          delete edits.values[key];
+          delete edits.original[key];
+        }
+        if (!Object.keys(edits.values).length) {
+          dirtyFields.delete(id);
+          state.saveStates.delete(id);
+          if (id === state.selectedId) renderSaveState(note);
+        }
+      } else {
+        setSaveState(id, 'failed');
+      }
+      renderNoteList();
       showToast(err?.message || '保存失败，草稿已保留。');
-      failed.add(id);
     }
   }
-  return failed.size === 0;
+  return ok;
 }
 
 function flushPendingSave() {
@@ -580,7 +598,7 @@ function queueSave(note, key, previousValue, immediate = false) {
   edits.values[key] = note[key];
   if (!Object.hasOwn(edits.original, key)) edits.original[key] = previousValue;
   dirtyFields.set(note.id, edits);
-  updateSaveHint('待保存...');
+  setSaveState(note.id, 'pending');
   renderNoteList();
   clearSaveTimer();
   if (immediate) return flushPendingSave();
@@ -605,65 +623,91 @@ function scheduleSave(immediate = false, key) {
   return queueSave(note, key, previous, immediate);
 }
 
-async function changeFlags(id, action) {
+function pinState(note) {
+  return { pinned: Boolean(note.pinned), shadowPinned: Boolean(note.shadowPinned) };
+}
+
+async function changeFlags(id, action, previous) {
   closeContextMenu();
   if (busyAction) return;
-  await flushPendingSave();
-  const note = state.notes.find((n) => n.id === id);
-  if (!note) return;
-  const key = action === 'pin' ? 'pinned' : action === 'shadow' ? 'shadowPinned' : 'linkedMemoryId';
-  const previous = note[key];
-  if (action === 'pin') {
-    note.pinned = !note.pinned;
-    if (note.pinned) note.shadowPinned = false;
-  } else if (action === 'shadow') {
-    note.shadowPinned = !note.shadowPinned;
-    if (note.shadowPinned) note.pinned = false;
-  } else {
-    note.linkedMemoryId = '';
-  }
-  sortNotesInPlace();
-  if (id === state.selectedId) renderEditor();
-  await queueSave(note, key, previous, true);
-  if (!dirtyFields.has(id)) {
-    if (action === 'shadow') showToast(note.shadowPinned ? '已设为影子置顶' : '已取消影子置顶');
-    if (action === 'unlink') showToast('已解除与哈基秘书记忆的关联');
+  const shown = state.notes.find((n) => n.id === id);
+  if (!shown) return;
+  const original = previous || pinState(shown);
+  busyAction = true;
+  try {
+    await flushPendingSave();
+    const note = state.notes.find((n) => n.id === id);
+    if (!note) return;
+    if (action === 'unlink') {
+      const link = note.linkedMemoryId;
+      note.linkedMemoryId = '';
+      await queueSave(note, 'linkedMemoryId', link, true);
+      if (!dirtyFields.has(id)) showToast('已解除与哈基秘书记忆的关联');
+    } else {
+      if (dirtyFields.has(id)) return showToast('请先保存或另存这张卡的草稿。');
+      const values = {
+        pinned: action === 'pin' && !original.pinned,
+        shadowPinned: action === 'shadow' && !original.shadowPinned,
+      };
+      dirtyFields.set(id, { values, original });
+      if (await flushPendingSave() && action === 'shadow') {
+        showToast(note.shadowPinned ? '已设为影子置顶' : '已取消影子置顶');
+      }
+    }
+    if (id === state.selectedId) renderEditor();
+  } finally {
+    busyAction = false;
   }
 }
 
 const unlinkMemoryFromNote = (id) => changeFlags(id, 'unlink');
-const togglePinNote = (id) => changeFlags(id, 'pin');
-const toggleShadowPinNote = (id) => changeFlags(id, 'shadow');
+const togglePinNote = (id, previous) => changeFlags(id, 'pin', previous);
+const toggleShadowPinNote = (id, previous) => changeFlags(id, 'shadow', previous);
 
-async function handleCreateNote() {
+async function handleCreateNote(draft = null) {
   if (busyAction) return;
-  await flushPendingSave();
+  const draftState = draft && state.saveStates.get(draft.id);
+  if (draft && !draftState?.failed) return;
+  if (!draft) await flushPendingSave();
+  if (busyAction) return;
   busyAction = true;
   invalidateSnapshot();
   try {
-    const payload = await callUi('scratchpad_ui_save', {
+    // 仅主动另存。保留影子隐私及用户字段，不带原 ID 或已遗忘的关联。
+    const payload = await callUi('scratchpad_ui_save', draft ? {
+      title: draft.title, body: draft.body, workspace: draft.workspace, tags: draft.tags,
+      source: 'user', status: draft.status, ...pinState(draft),
+    } : {
       title: '新随笔',
       body: '',
       source: 'user',
       status: ['pending', 'discussing'].includes(state.statusFilter) ? state.statusFilter : 'pending',
     });
-    if (!payload.note?.id) throw new Error('未收到保存回执。');
+    if (!payload.note?.id || payload.note.id === draft?.id) throw new Error('未收到保存回执。');
+    // 只有这一版已另存才释放原卡草稿。回执等待期间的新输入仍留在原卡。
+    if (draft && draftState.phase === 'failed' && state.saveStates.get(draft.id) === draftState) {
+      Object.assign(draft, dirtyFields.get(draft.id).original);
+      dirtyFields.delete(draft.id);
+      state.saveStates.delete(draft.id);
+    }
     state.notes.unshift(payload.note);
     sortNotesInPlace();
     if (payload.counts) state.counts = payload.counts;
     if (payload.workspaces) state.workspaces = payload.workspaces;
     state.selectedId = payload.note.id;
+    if (payload.note.shadowPinned) state.shadowExpanded = true;
     state.loading = false;
     state.error = '';
     state.editingNoteIds.add(payload.note.id);
     state.newlyCreatedEditIds.add(payload.note.id);
-    state.confirmDeleteId = '';
+    state.confirmDelete = null;
     state.wsDropdownOpen = false;
     closeContextMenu();
     if (['done', 'archived'].includes(state.statusFilter)) state.statusFilter = 'all';
     renderAll();
     document.getElementById('note-title')?.focus();
     document.getElementById('note-title')?.select();
+    if (draft) showToast(dirtyFields.has(draft.id) ? '已另存新卡，之后的修改仍在原卡。' : '草稿已另存新卡。');
   } catch (err) {
     showToast(err?.message || '新建随笔失败，请重试。');
   } finally {
@@ -674,22 +718,32 @@ async function handleCreateNote() {
 
 async function handleDeleteNote(id) {
   if (busyAction) return;
-  if (state.confirmDeleteId !== id) {
-    await flushPendingSave();
-    if (state.selectedId !== id || busyAction) return;
-    state.confirmDeleteId = id;
+  const confirmation = state.confirmDelete;
+  const flushed = await flushPendingSave();
+  if (busyAction || state.selectedId !== id || state.confirmDelete !== confirmation) return;
+  const version = getSelectedNote()?.updatedAt;
+  state.confirmDelete = null;
+  if (flushed !== true || dirtyFields.has(id)) {
+    renderEditor();
+    return showToast('这张卡还有未保存的修改，已取消删除。');
+  }
+  if (!version || (confirmation?.id === id && confirmation.updatedAt !== version)) {
+    renderEditor();
+    return showToast('随笔版本已变化，请刷新后重新确认。');
+  }
+  if (confirmation?.id !== id) {
+    state.confirmDelete = { id, updatedAt: version };
     renderEditor();
     return;
   }
-  await flushPendingSave();
-  if (busyAction || state.selectedId !== id) return;
   busyAction = true;
   invalidateSnapshot();
-  state.confirmDeleteId = '';
+  const pane = document.getElementById('editor-pane');
+  pane.inert = true;
   try {
-    const payload = await callUi('scratchpad_ui_delete', { id });
+    const payload = await callUi('scratchpad_ui_delete', { id, expectedUpdatedAt: confirmation.updatedAt });
     if (payload.id !== id || payload.deleted !== true) throw new Error('删除未获确认。');
-    dirtyFields.delete(id);
+    state.saveStates.delete(id);
     state.editingNoteIds.delete(id);
     state.newlyCreatedEditIds.delete(id);
     state.notes = state.notes.filter((n) => n.id !== id);
@@ -700,6 +754,7 @@ async function handleDeleteNote(id) {
   } catch (err) {
     showToast(err?.message || '删除失败，随笔仍保留在面板。');
   } finally {
+    pane.inert = false;
     invalidateSnapshot();
     busyAction = false;
     renderAll();
@@ -782,6 +837,7 @@ function mountShell() {
           <div class="sidebar-controls">
             <input type="search" id="search-input" class="search-input" placeholder="搜索标题、正文、项目或标签..." />
             <div class="status-tabs" id="status-tabs"></div>
+            <button type="button" class="btn btn-danger" id="btn-failed-drafts" hidden></button>
           </div>
           <div class="note-list" id="note-list"></div>
         </aside>
@@ -792,7 +848,11 @@ function mountShell() {
     <div id="toast-root"></div>
   `;
 
-  document.getElementById('btn-new').addEventListener('click', handleCreateNote);
+  document.getElementById('btn-new').addEventListener('click', () => handleCreateNote());
+  document.getElementById('btn-failed-drafts').addEventListener('click', () => {
+    const ids = failedDraftIds();
+    if (ids.length) return selectCard(ids[(ids.indexOf(state.selectedId) + 1) % ids.length]);
+  });
   document.getElementById('btn-refresh').addEventListener('click', async () => {
     if (busyAction) return;
     await flushPendingSave();
@@ -839,10 +899,35 @@ function mountShell() {
   });
 }
 
-function updateSaveHint(text) {
-  state.saveHint = text;
-  const el = document.getElementById('save-hint');
-  if (el) el.textContent = text;
+function setSaveState(id, phase, updatedAt) {
+  const failed = phase === 'failed' || (phase !== 'saved' && Boolean(state.saveStates.get(id)?.failed));
+  state.saveStates.set(id, { phase, failed, updatedAt });
+  if (id === state.selectedId) renderSaveState(getSelectedNote());
+}
+
+function renderSaveState(note) {
+  const hint = document.getElementById('save-hint');
+  if (!hint || !note) return;
+  const status = state.saveStates.get(note.id);
+  const time = formatShortTime(note.updatedAt);
+  const labels = { pending: '待保存...', saving: '保存中...', failed: '保存失败（草稿已保留）' };
+  hint.textContent = labels[status?.phase] ||
+    (status?.phase === 'saved' && status.updatedAt === note.updatedAt ? `已自动保存 ${time}` : `更新于 ${time}`);
+  hint.className = status?.failed ? 'save-hint save-error' : 'save-hint';
+  document.getElementById('save-recovery').hidden = !status?.failed;
+}
+
+function retryDraft(id) {
+  if (state.saveStates.get(id)?.phase !== 'failed') return;
+  setSaveState(id, 'pending');
+  return flushPendingSave();
+}
+
+function flushBeforeClose() {
+  for (const id of failedDraftIds()) {
+    if (state.saveStates.get(id).phase === 'failed') setSaveState(id, 'pending');
+  }
+  return flushPendingSave();
 }
 
 function renderTopbarSub() {
@@ -922,6 +1007,7 @@ function buildNoteCardHtml(n, isShadowCard = false) {
     <div class="note-card ${active} ${pinnedClass}" role="button" tabindex="0" data-id="${escapeHtml(n.id)}">
       <div class="note-card-head">
         <span class="note-card-title">${escapeHtml(n.title || '新随笔')}</span>
+        ${state.saveStates.get(n.id)?.failed ? '<span class="badge badge-save-failed">保存失败</span>' : ''}
         ${headRight}
       </div>
       <div class="note-card-preview">${escapeHtml(preview)}</div>
@@ -939,9 +1025,19 @@ function buildNoteCardHtml(n, isShadowCard = false) {
   `;
 }
 
+function failedDraftIds() {
+  return [...dirtyFields.keys()].filter(id => state.saveStates.get(id)?.failed);
+}
+
 function renderNoteList() {
   const el = document.getElementById('note-list');
   if (!el) return;
+
+  // 搜索、归档筛选或折叠影子抽屉时，仍可逐张找回失败稿。
+  const locate = document.getElementById('btn-failed-drafts');
+  const count = failedDraftIds().length;
+  locate.hidden = !count;
+  locate.textContent = `${count} 张卡保存失败 · ${count > 1 ? '查看下一张' : '查看草稿'}`;
 
   if (state.loading) {
     el.innerHTML = '<div class="empty-state">加载随笔中...</div>';
@@ -1048,22 +1144,6 @@ function renderNoteList() {
     });
   }
 
-  async function selectCard(nextId) {
-    if (!nextId || nextId === state.selectedId || busyAction) return;
-    const prevId = state.selectedId;
-    await flushPendingSave();
-    if (prevId && state.newlyCreatedEditIds.has(prevId)) {
-      state.editingNoteIds.delete(prevId);
-      state.newlyCreatedEditIds.delete(prevId);
-    }
-    state.selectedId = nextId;
-    state.confirmDeleteId = '';
-    state.wsDropdownOpen = false;
-    state.saveHint = dirtyFields.has(nextId) ? '待保存...' : '';
-    renderNoteList();
-    renderEditor();
-  }
-
   el.querySelectorAll('.note-card').forEach((card) => {
     card.addEventListener('click', (e) => {
       if (e.target.closest('.card-pin-btn')) return;
@@ -1106,6 +1186,30 @@ function renderNoteList() {
   });
 }
 
+async function selectCard(nextId, toggleEdit = false) {
+  if (!nextId || (!toggleEdit && nextId === state.selectedId) || busyAction) return;
+  const prevId = state.selectedId;
+  await flushPendingSave();
+  if (busyAction || !state.notes.some(n => n.id === nextId)) return;
+  if (nextId !== prevId && state.newlyCreatedEditIds.has(prevId)) {
+    state.editingNoteIds.delete(prevId);
+    state.newlyCreatedEditIds.delete(prevId);
+  }
+  if (toggleEdit) {
+    if (isNoteEditing(nextId)) {
+      state.editingNoteIds.delete(nextId);
+      state.newlyCreatedEditIds.delete(nextId);
+    } else {
+      state.editingNoteIds.add(nextId);
+    }
+  }
+  state.selectedId = nextId;
+  state.confirmDelete = null;
+  state.wsDropdownOpen = false;
+  renderNoteList();
+  renderEditor();
+}
+
 function closeContextMenu() {
   if (!state.contextMenu) return;
   state.contextMenu = null;
@@ -1128,6 +1232,10 @@ function renderContextMenu() {
   }
 
   const targetEditing = isNoteEditing(target.id);
+  const original = pinState(target);
+  const recovery = state.saveStates.get(target.id)?.failed ? `
+      <button type="button" class="context-menu-item" role="menuitem" data-action="retry">重试保存</button>
+      <button type="button" class="context-menu-item" role="menuitem" data-action="save-as">另存新卡</button>` : '';
   const pinLabel = target.shadowPinned ? '改为普通置顶' : target.pinned ? '取消置顶' : '置顶随笔';
   const shadowTitle = target.shadowPinned ? '取消影子置顶' : '设为影子置顶';
   const shadowDesc = target.shadowPinned ? '恢复至常规列表与原状态计数' : '常驻折叠小抄 · 不计待办 · 对 AI 隐身';
@@ -1153,6 +1261,7 @@ function renderContextMenu() {
         <span>📋</span>
         <span>复制 Markdown</span>
       </button>
+      ${recovery}
     </div>
   `;
 
@@ -1172,36 +1281,19 @@ function renderContextMenu() {
         const targetId = target.id;
         closeContextMenu();
         if (action === 'pin') {
-          await togglePinNote(targetId);
+          await togglePinNote(targetId, original);
         } else if (action === 'shadow-pin') {
-          await toggleShadowPinNote(targetId);
+          await toggleShadowPinNote(targetId, original);
         } else if (action === 'preview') {
-          if (busyAction) return;
-          const prevId = state.selectedId;
-          await flushPendingSave();
-          if (targetId !== prevId && prevId && state.newlyCreatedEditIds.has(prevId)) {
-            state.editingNoteIds.delete(prevId);
-            state.newlyCreatedEditIds.delete(prevId);
-          }
-          if (isNoteEditing(targetId)) {
-            state.editingNoteIds.delete(targetId);
-            state.newlyCreatedEditIds.delete(targetId);
-          } else {
-            state.editingNoteIds.add(targetId);
-          }
-          if (targetId !== state.selectedId) {
-            state.selectedId = targetId;
-            state.confirmDeleteId = '';
-            state.wsDropdownOpen = false;
-          }
-          renderNoteList();
-          renderEditor();
+          await selectCard(targetId, true);
+        } else if (action === 'retry') {
+          await retryDraft(targetId);
+        } else if (action === 'save-as') {
+          if (state.saveStates.get(targetId)?.failed) await handleCreateNote(target);
         } else if (action === 'copy') {
-          if (targetId === state.selectedId) {
-            await flushPendingSave();
-          }
+          if (targetId === state.selectedId && !state.saveStates.get(targetId)?.failed) await flushPendingSave();
           const latest = state.notes.find((n) => n.id === targetId);
-          if (latest) copyNoteMarkdown(latest);
+          if (latest) await copyNoteMarkdown(latest);
         }
       });
     });
@@ -1299,7 +1391,7 @@ function renderEditor() {
   }
 
   const editing = isNoteEditing(note.id);
-  const isConfirming = state.confirmDeleteId === note.id;
+  const isConfirming = state.confirmDelete?.id === note.id;
   const sendBtn = state.canSendMessage ? '<button type="button" class="btn" id="btn-send">发到当前对话</button>' : '';
   const linkPillHtml = note.linkedMemoryId
     ? `
@@ -1370,9 +1462,15 @@ function renderEditor() {
         ${sendBtn}
       </div>
       <div class="toolbar-group">
-        <span class="save-hint" id="save-hint">${escapeHtml(state.saveHint || `更新于 ${formatShortTime(note.updatedAt)}`)}</span>
+        <span class="save-hint" id="save-hint" role="status"></span>
         <button type="button" class="btn ${isConfirming ? 'btn-danger-solid' : 'btn-danger'}" id="btn-delete">${isConfirming ? '确认删除?' : '删除'}</button>
       </div>
+    </div>
+    <div class="save-recovery" id="save-recovery" hidden>
+      <span>草稿仅留在本面板，关闭后可能丢失。</span>
+      <button type="button" class="btn" id="btn-retry-save">重试</button>
+      <button type="button" class="btn" id="btn-copy-draft">复制</button>
+      <button type="button" class="btn" id="btn-save-as" title="保留影子状态，不沿用记忆关联">另存新卡</button>
     </div>
     ${headerHtml}
     <div class="editor-body-wrap">
@@ -1380,6 +1478,10 @@ function renderEditor() {
     </div>
   `;
 
+  renderSaveState(note);
+  document.getElementById('btn-retry-save').addEventListener('click', () => retryDraft(note.id));
+  document.getElementById('btn-copy-draft').addEventListener('click', () => copyNoteMarkdown(note));
+  document.getElementById('btn-save-as').addEventListener('click', () => handleCreateNote(note));
   if (editing) document.getElementById('note-body').value = note.body || '';
   const statusSelectEl = document.getElementById('note-status');
   for (const key of ['title', 'body', 'workspace', 'tags', 'status']) {
@@ -1394,10 +1496,8 @@ function renderEditor() {
 
   const unshadowBtn = document.getElementById('btn-unshadow');
   if (unshadowBtn) {
-    unshadowBtn.addEventListener('click', () => {
-      const current = getSelectedNote();
-      if (current) toggleShadowPinNote(current.id);
-    });
+    const original = pinState(note);
+    unshadowBtn.addEventListener('click', () => toggleShadowPinNote(note.id, original));
   }
 
   const unlinkBtn = document.getElementById('btn-unlink-memory');
@@ -1602,12 +1702,12 @@ async function bootstrap() {
 
   app.onteardown = async () => {
     try {
-      await flushPendingSave();
+      await flushBeforeClose();
     } catch {
       // 单条保存失败不阻断面板关闭
     }
     stopAutoSync();
-    return {};
+    return dirtyFields.size ? { saved: false } : {};
   };
 
   try {
@@ -1630,7 +1730,7 @@ async function bootstrap() {
     window.addEventListener('focus', scheduleFocusSync);
     window.addEventListener('beforeunload', () => {
       if ((dirtyFields.size > 0 || saveTask) && !busyAction) {
-        flushPendingSave();
+        flushBeforeClose();
       }
     });
     state.autoSyncTimer = setInterval(() => {

@@ -54,7 +54,9 @@ test('a corrupt, incomplete or unreadable ledger cannot authorize a partial dele
   rows(base, { id, forgotten: true });
   const shard = path.join(shards, 'device.jsonl');
   function retained() {
-    assert.deepEqual(syncForgottenLinkedNotes(scratch, memory).pruned, []);
+    const result = syncForgottenLinkedNotes(scratch, memory);
+    assert.deepEqual(result.pruned, []);
+    assert.equal(result.incomplete, true);
     assert.equal(getNote(scratch, note.id).title, 'keep');
   }
   fs.writeFileSync(shard, '{"type":"unforget","targetId":');
@@ -75,6 +77,39 @@ test('a corrupt, incomplete or unreadable ledger cannot authorize a partial dele
   retained();
   fault.mock.restore();
   assert.equal(syncForgottenLinkedNotes(scratch, memory).pruned[0].id, note.id);
+});
+
+test('R4-11 遗忘清理区分锁内重读报忙与完成，重试仅删除仍关联的随笔', t => {
+  const { scratch, memory, base } = fixture(t);
+  rows(base, { id: 'linked', forgotten: true });
+  const { id } = createNote(scratch, { linkedMemoryId: 'linked' });
+  const target = path.join(scratch, 'notes', id + '.md');
+  const read = fs.readFileSync;
+  let busyOnScan = true;
+  let blocked = false;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === target && busyOnScan) {
+      busyOnScan = false;
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    }
+    if (file === target && !blocked && fs.existsSync(path.join(scratch, '.scratchpad.lock'))) {
+      blocked = true;
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    }
+    return read(file, ...args);
+  });
+  const scan = syncForgottenLinkedNotes(scratch, memory);
+  assert.equal(busyOnScan, false);
+  assert.deepEqual(scan, { pruned: [], incomplete: true });
+  const first = syncForgottenLinkedNotes(scratch, memory);
+  assert.equal(blocked, true);
+  assert.equal(first.incomplete, true);
+  assert.deepEqual(first.pruned, []);
+  assert.ok(getNote(scratch, id));
+  const next = syncForgottenLinkedNotes(scratch, memory);
+  assert.equal(next.incomplete, false);
+  assert.deepEqual(next.pruned.map(n => n.id), [id]);
+  assert.equal(getNote(scratch, id), null);
 });
 
 test('基础记录不是遗忘事件；恢复事件优先，基线分歧、越界分片均不能授权清理', t => {

@@ -596,6 +596,27 @@ textarea {
   color: var(--fg-3);
 }
 
+.save-hint.save-error,
+.badge-save-failed,
+.save-recovery {
+  color: var(--danger);
+}
+
+.badge-save-failed,
+.save-recovery {
+  background: var(--danger-bg);
+  flex-shrink: 0;
+}
+
+.save-recovery:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
 .shadow-pill {
   display: inline-flex;
   align-items: center;

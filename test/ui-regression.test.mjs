@@ -15,6 +15,7 @@ function note(id, body) {
 async function panel(notes, call, init = {}) {
   const nodes = new Map();
   const timers = new Map();
+  const copied = [];
   let timeId = 0;
   let app;
   const events = () => ({
@@ -28,6 +29,7 @@ async function panel(notes, call, init = {}) {
   function element(id, tag) {
     return { ...events(), id, tagName: tag.toUpperCase(), value: '', dataset: {}, style: {}, cards: [], tabs: [],
       contains(node) { return node?.parentId === this.id; },
+      getBoundingClientRect: () => ({ width: 160, height: 240 }),
       focus() { document.activeElement = this; }, select() {},
       set innerHTML(html) {
         this.html = html;
@@ -37,6 +39,14 @@ async function panel(notes, call, init = {}) {
           child.parentId = id;
           child.value = m[3].match(/value="([^"]*)"/)?.[1] || '';
           nodes.set(m[2], child);
+        }
+        const menu = nodes.get('note-context-menu');
+        if (id === 'context-menu-root' && menu) {
+          menu.items = [...html.matchAll(/<button[^>]+data-action="([^"]+)"/g)].map(m => {
+            const item = element('', 'button');
+            item.dataset.action = m[1];
+            return item;
+          });
         }
         this.cards = [...html.matchAll(/class="note-card [^"]*"[^>]*?data-id="([^"]+)"/g)].map(m => {
           const card = element('', 'div');
@@ -53,6 +63,7 @@ async function panel(notes, call, init = {}) {
       querySelectorAll(selector) {
         if (selector === '.note-card') return this.cards;
         if (selector === '.status-tab') return this.tabs;
+        if (selector === '.context-menu-item') return this.items;
         return [];
       },
     };
@@ -67,6 +78,7 @@ async function panel(notes, call, init = {}) {
   }
   const set = (fn, ms) => { const id = ++timeId; timers.set(id, { fn, ms }); return id; };
   vm.runInNewContext(source, { App, document, window, setTimeout: set, setInterval: set,
+    navigator: { clipboard: { writeText: async text => copied.push(text) } },
     clearTimeout: id => timers.delete(id), clearInterval: id => timers.delete(id) });
   await tick();
   app.ontoolresult({
@@ -77,7 +89,16 @@ async function panel(notes, call, init = {}) {
     _meta: { 'agy-scratchpad/initialSnapshot': init.snapshot || snapshot(structuredClone(notes), 'R0') },
   });
   return {
-    nodes, document, window, app,
+    nodes, document, window, app, copied,
+    async menu(id, action) {
+      const card = nodes.get('note-list').cards.find(c => c.dataset.id === id);
+      assert.ok(card, 'Missing card: ' + id);
+      card.fire('contextmenu', { preventDefault() {}, clientX: 22, clientY: 30 });
+      const item = nodes.get('note-context-menu').items.find(el => el.dataset.action === action);
+      assert.ok(item, 'Missing menu action: ' + action);
+      await item.fire('click');
+      await tick();
+    },
     type(id, value) {
       const el = nodes.get(id);
       el.focus();
@@ -493,4 +514,226 @@ test('归档按需分页加载与关联记忆 supersedes 轻提示徽章渲染',
   assert.ok(ui.nodes.get('note-list').html.includes('归档第一页内容'));
   assert.ok(ui.nodes.get('note-list').html.includes('归档第二页内容'));
   assert.equal(ui.nodes.get('btn-load-more-archived'), undefined);
+});
+
+test('R4-07 失败标记跟卡，点击、右键、新建、删除回选不串提示，复制和重试使用本卡草稿', async () => {
+  const a = note('a', '旧版'), b = note('b', '另一卡');
+  let writable = false;
+  const calls = [];
+  const ui = await panel([a, b], async ({ name, arguments: args }) => {
+    calls.push({ name, args });
+    if (name === 'scratchpad_ui_delete') return { structuredContent: { id: args.id, deleted: true, counts: null } };
+    if (args.id === 'a' && !writable) return { isError: true, content: [{ text: '写入冲突' }] };
+    const base = args.id === 'a' ? a : args.id === 'b' ? b : note('new', '');
+    return { structuredContent: { note: { ...base, body: args.body }, counts: null } };
+  });
+  const failed = () => {
+    assert.match(ui.nodes.get('save-hint').textContent, /保存失败/);
+    assert.equal(ui.nodes.get('save-recovery').hidden, false);
+    assert.match(ui.nodes.get('note-list').html, /badge-save-failed/);
+  };
+  await ui.toggleEdit();
+  ui.type('note-body', '只在 A 的增量');
+  await ui.fireTimer(400);
+  await ui.fireTimer(2400);
+  failed();
+  await ui.select('b');
+  await ui.toggleEdit();
+  ui.type('note-body', 'B 保存成功');
+  await ui.fireTimer(400);
+  assert.match(ui.nodes.get('save-hint').textContent, /已自动保存/);
+  assert.equal(ui.nodes.get('save-recovery').hidden, true);
+  await ui.menu('a', 'preview');
+  failed();
+  assert.match(ui.nodes.get('editor-pane').html, /只在 A 的增量/);
+  await ui.nodes.get('btn-copy-draft').fire('click');
+  assert.deepEqual(ui.copied, ['# a\n\n只在 A 的增量\n']);
+  await ui.nodes.get('btn-new').fire('click');
+  assert.doesNotMatch(ui.nodes.get('save-hint').textContent, /失败|待保存/);
+  await ui.nodes.get('btn-delete').fire('click');
+  await tick();
+  await ui.nodes.get('btn-delete').fire('click');
+  await tick();
+  assert.equal(calls.at(-1).name, 'scratchpad_ui_delete');
+  failed();
+  await ui.select('b');
+  assert.match(ui.nodes.get('save-hint').textContent, /已自动保存/);
+  await ui.select('a');
+  failed();
+  writable = true;
+  await ui.nodes.get('btn-retry-save').fire('click');
+  await tick();
+  assert.deepEqual(calls.at(-1).args, { id: 'a', body: '只在 A 的增量', expectedFields: { body: '旧版' } });
+  assert.equal(ui.nodes.get('save-recovery').hidden, true);
+  assert.match(ui.nodes.get('save-hint').textContent, /已自动保存/);
+  assert.doesNotMatch(ui.nodes.get('note-list').html, /badge-save-failed/);
+});
+
+test('R4-07 失败影子稿另存须主动操作，保留影子与用户字段，不继承已遗忘关联，另存失败仍可补救', async () => {
+  const a = { ...note('shadow', '原文'), shadowPinned: true, linkedMemoryId: 'gone', tags: ['甲'], workspace: '虚构项目' };
+  const created = [];
+  const ui = await panel([a], async ({ arguments: args }) => {
+    if (!args.id) {
+      created.push(args);
+      if (created.length > 1) return { structuredContent: { note: { ...note('copy', ''), ...args } } };
+    }
+    return { isError: true, content: [{ text: '写入失败' }] };
+  });
+  await ui.toggleEdit();
+  ui.type('note-title', '手写标题');
+  ui.type('note-body', '保留这一段');
+  await ui.fireTimer(400);
+  assert.equal(created.length, 0);
+  await ui.nodes.get('btn-save-as').fire('click');
+  await tick();
+  assert.equal(ui.nodes.get('note-body').value, '保留这一段');
+  assert.equal(ui.nodes.get('save-recovery').hidden, false);
+  await ui.menu('shadow', 'save-as');
+  assert.equal(created.length, 2);
+  for (const args of created) {
+    assert.equal(args.id, undefined);
+    assert.ok(!args.linkedMemoryId);
+    assert.equal(args.shadowPinned, true);
+    assert.equal(args.pinned, false);
+    assert.equal(args.title, '手写标题');
+    assert.equal(args.body, '保留这一段');
+    assert.equal(args.workspace, '虚构项目');
+    assert.deepEqual(args.tags, ['甲']);
+  }
+  assert.equal(ui.nodes.get('note-body').value, '保留这一段');
+  assert.equal(ui.nodes.get('save-recovery').hidden, true);
+  assert.match(ui.nodes.get('note-list').html, /data-id="copy"/);
+  assert.doesNotMatch(ui.nodes.get('note-list').html, /badge-save-failed/);
+  const result = await ui.app.onteardown();
+  assert.notEqual(result.saved, false, '已另存的这版草稿不能在关闭时再次写回原卡');
+});
+
+test('R4-07 被筛选隐藏的失败稿仍能找回，另存回执不能吞掉发送之后的新输入', async () => {
+  const a = note('a', '旧稿'), b = note('b', '另一个条目');
+  let finish;
+  const ui = await panel([a, b], ({ arguments: args }) => {
+    if (args.id) return { isError: true, content: [{ text: '冲突' }] };
+    return new Promise(resolve => { finish = () => resolve({ structuredContent: { note: { ...note('copy', ''), ...args } } }); });
+  });
+  await ui.toggleEdit();
+  ui.type('note-body', '第一段');
+  await ui.fireTimer(400);
+  await ui.select('b');
+  ui.type('search-input', '另一个条目');
+  assert.doesNotMatch(ui.nodes.get('note-list').html, /第一段/);
+  const locate = ui.nodes.get('btn-failed-drafts');
+  assert.equal(locate.hidden, false);
+  await locate.fire('click');
+  await tick();
+  assert.equal(ui.nodes.get('note-body').value, '第一段');
+  const pending = ui.nodes.get('btn-save-as').fire('click');
+  await tick();
+  ui.type('note-body', '第一段＋第二段');
+  finish();
+  await pending;
+  assert.equal(ui.nodes.get('note-body').value, '第一段');
+  await locate.fire('click');
+  await tick();
+  assert.equal(ui.nodes.get('note-body').value, '第一段＋第二段');
+  assert.equal(ui.nodes.get('save-recovery').hidden, false);
+});
+
+test('R4-08 确认中发生草稿冲突不发删，保留编辑输入，关闭不假报保存成功', async () => {
+  const a = note('a', '原文');
+  const requests = [];
+  const ui = await panel([a], async req => {
+    requests.push(req);
+    return { isError: true, content: [{ text: '同字段冲突' }] };
+  });
+  await ui.toggleEdit();
+  ui.nodes.get('btn-delete').fire('click');
+  await tick();
+  assert.match(ui.nodes.get('editor-pane').html, /确认删除/);
+  ui.type('note-body', '确认中新增');
+  for (let i = 0; i < 3; i++) {
+    ui.nodes.get('btn-delete').fire('click');
+    await tick();
+    assert.equal(ui.nodes.get('note-body').value, '确认中新增');
+    assert.doesNotMatch(ui.nodes.get('editor-pane').html, /确认删除/);
+  }
+  const beforeClose = requests.length;
+  assert.ok(beforeClose > 0);
+  assert.equal((await ui.app.onteardown()).saved, false);
+  assert.equal(requests.length, beforeClose + 1, '关闭前仍尝试一次刷盘');
+  assert.ok(requests.every(req => req.name === 'scratchpad_ui_save' && req.arguments.body === '确认中新增'));
+});
+
+test('R4-08 删除使用第一次确认的版本，两次点击间轮询换版时取消，服务器拒删后须重新确认', async () => {
+  const a = note('a', '初版');
+  const changed = { ...a, updatedAt: '2000-01-03', body: '外部新稿' };
+  const deletes = [];
+  const ui = await panel([a], async ({ name, arguments: args }) => {
+    if (name === 'scratchpad_ui_list') return { structuredContent: snapshot([changed], 'r2') };
+    deletes.push(args);
+    return { isError: true, content: [{ text: '版本冲突，请刷新' }] };
+  });
+  async function click() { ui.nodes.get('btn-delete').fire('click'); await tick(); }
+  await click();
+  await ui.fireTimer(3000, true);
+  await click();
+  assert.deepEqual(deletes, []);
+  await click();
+  await click();
+  assert.deepEqual(deletes, [{ id: 'a', expectedUpdatedAt: changed.updatedAt }]);
+  assert.match(ui.nodes.get('editor-pane').html, /外部新稿/);
+  assert.doesNotMatch(ui.nodes.get('editor-pane').html, /确认删除/);
+  assert.match(ui.nodes.get('toast-root').html, /刷新/);
+});
+
+test('R4-09 右键切换成对发送旧值，未确认不显示成功，失败不遗留待写标志', async () => {
+  const a = { ...note('a', '原文'), pinned: true };
+  const writes = [];
+  const ui = await panel([a], req => new Promise(resolve => writes.push({ args: req.arguments, resolve })));
+  const toShadow = ui.menu('a', 'shadow-pin');
+  await tick();
+  assert.deepEqual(writes[0].args.expectedFields, { pinned: true, shadowPinned: false });
+  assert.equal(writes[0].args.shadowPinned, true);
+  assert.doesNotMatch(ui.nodes.get('editor-pane').html, /shadow-pill/);
+  writes[0].resolve({ isError: true, content: [{ text: '置顶状态已变化' }] });
+  await toShadow;
+  assert.match(ui.nodes.get('note-list').html, /is-pinned/);
+  assert.doesNotMatch(ui.nodes.get('editor-pane').html, /shadow-pill/);
+  const retry = ui.menu('a', 'shadow-pin');
+  await tick();
+  assert.deepEqual(writes[1].args, writes[0].args);
+  const shadow = { ...a, shadowPinned: true, pinned: false };
+  writes[1].resolve({ structuredContent: { note: shadow } });
+  await retry;
+  assert.match(ui.nodes.get('editor-pane').html, /shadow-pill/);
+  const toPin = ui.menu('a', 'pin');
+  await tick();
+  assert.deepEqual(writes[2].args.expectedFields, { pinned: false, shadowPinned: true });
+  assert.equal(writes[2].args.pinned, true);
+  writes[2].resolve({ structuredContent: { note: a } });
+  await toPin;
+  assert.match(ui.nodes.get('note-list').html, /is-pinned/);
+});
+
+test('R4-09 置顶等待期间输入的正文独立保存，失败的标志不会再次发送', async () => {
+  const a = note('a', '初稿');
+  const writes = [];
+  let rejectPin;
+  const ui = await panel([a], req => {
+    writes.push(req.arguments);
+    if (writes.length === 1) return new Promise(resolve => {
+      rejectPin = () => resolve({ isError: true, content: [{ text: '置顶冲突' }] });
+    });
+    return { structuredContent: { note: { ...a, body: req.arguments.body } } };
+  });
+  await ui.toggleEdit();
+  const pending = ui.menu('a', 'pin');
+  await tick();
+  ui.type('note-body', '等待中继续写的内容');
+  rejectPin();
+  await pending;
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[1], { id: 'a', body: '等待中继续写的内容', expectedFields: { body: '初稿' } });
+  assert.equal(ui.nodes.get('note-body').value, '等待中继续写的内容');
+  assert.doesNotMatch(ui.nodes.get('note-list').html, /is-pinned/);
+  assert.match(ui.nodes.get('save-hint').textContent, /已自动保存/);
 });

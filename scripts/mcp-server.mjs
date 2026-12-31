@@ -299,6 +299,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         id: { type: 'string' },
+        expectedUpdatedAt: { type: 'string', description: '确认删除时看到的随笔更新时间。' },
       },
       required: ['id'],
     },
@@ -377,6 +378,7 @@ const memoryCache = {
   prunedDir: '',
   prunedFp: '',
   prunedNotesRev: '',
+  pruneIncomplete: false,
 };
 
 function getCachedProjects() {
@@ -406,7 +408,7 @@ function getCachedMemoryLinkState() {
   }
   const linkState = readMemoryLinkState(dir);
   memoryCache.dir = dir;
-  memoryCache.fp = fp;
+  memoryCache.fp = linkState.incomplete ? '' : fp;
   memoryCache.linkState = linkState;
   return linkState;
 }
@@ -417,6 +419,7 @@ function syncMemoryIfChanged(dataDir) {
   if (fp === 'empty') {
     memoryCache.prunedDir = memDir;
     memoryCache.prunedFp = fp;
+    memoryCache.pruneIncomplete = false;
     return { pruned: [] };
   }
   const notesRev = getNotesRevision(dataDir);
@@ -428,8 +431,11 @@ function syncMemoryIfChanged(dataDir) {
   ) {
     return { pruned: [] };
   }
-  const res = syncForgottenLinkedNotes(dataDir, memDir);
-  if (fp !== 'err') {
+  const res = fp === 'err' ? { pruned: [], incomplete: true } : syncForgottenLinkedNotes(dataDir, memDir);
+  memoryCache.pruneIncomplete = res.incomplete;
+  if (res.incomplete) {
+    memoryCache.prunedFp = '';
+  } else {
     memoryCache.prunedDir = memDir;
     memoryCache.prunedFp = fp;
     memoryCache.prunedNotesRev = getNotesRevision(dataDir);
@@ -479,6 +485,24 @@ function viewRevision(dataDir, args = {}) {
 }
 
 const WRITE_TOOLS = new Set(['scratchpad_add', 'scratchpad_update', 'scratchpad_ui_save', 'scratchpad_ui_delete']);
+
+// 写入已经提交。统计和联动提示可以等下次轮询，不能让面板重发创建或删除。
+function committedUiResult(dataDir, committed) {
+  let payload;
+  try {
+    const meta = listNotes(dataDir, { includeShadow: true, excludeArchived: true });
+    payload = {
+      ...committed,
+      counts: meta.counts,
+      workspaces: mergeWorkspaces(meta.workspaces, getCachedProjects()),
+      revision: viewRevision(dataDir),
+    };
+    if (committed.note) payload.note = annotateNoteWithMemory(committed.note, getCachedMemoryLinkState().supersededBy);
+  } catch {
+    payload = { ...committed, counts: null };
+  }
+  return appResult(JSON.stringify(payload), payload);
+}
 
 function handleToolCall(name, args) {
   validateCall(name, args);
@@ -688,7 +712,8 @@ function dispatchTool(dataDir, name, args) {
     // 1. 无锁轻量指纹短路：仅 stat 目录/文件元数据，命中 ifNoneMatch 立刻返回（零写锁、零正文解析）
     const ifNoneMatch = typeof args.ifNoneMatch === 'string' ? args.ifNoneMatch.trim() : '';
     const fastRevision = viewRevision(dataDir, args);
-    if (ifNoneMatch && ifNoneMatch === fastRevision) {
+    // 上次读忙或分片残缺时，即使文件指纹未变，也要再核对一次。
+    if (ifNoneMatch && ifNoneMatch === fastRevision && !memoryCache.pruneIncomplete && !memoryCache.linkState.incomplete) {
       const unchanged = { unchanged: true, revision: fastRevision };
       return appResult(JSON.stringify(unchanged), unchanged);
     }
@@ -754,12 +779,15 @@ function dispatchTool(dataDir, name, args) {
     const note = hasId
       ? withNotesLock(dataDir, () => {
           const id = args.id.trim();
+          const changingPin = args.pinned !== undefined || args.shadowPinned !== undefined;
           if (Object.hasOwn(args, 'expectedFields')) {
             const base = args.expectedFields;
             if (!base || Array.isArray(base)) throw new NoteError('原始字段格式无效。');
             const current = getNote(dataDir, id);
             if (!current) throw new NoteError('未找到随笔。请先复制草稿。');
             for (const [field, value] of Object.entries(base)) {
+              // 置顶在 updateLocked 中成对严格核对，不能逐字段接受部分重合。
+              if (changingPin && (field === 'pinned' || field === 'shadowPinned')) continue;
               if (!Object.hasOwn(current, field) || !Object.hasOwn(args, field)) throw new NoteError('原始字段无效。');
               const actual = JSON.stringify(current[field]);
               if (actual !== JSON.stringify(value) && actual !== JSON.stringify(args[field])) {
@@ -768,6 +796,7 @@ function dispatchTool(dataDir, name, args) {
             }
           }
           return updateNote(dataDir, id, {
+            ...(changingPin ? { expectedPins: args.expectedFields } : {}),
             ...(args.title !== undefined ? { title: args.title } : {}),
             ...(args.body !== undefined ? { body: args.body } : {}),
             ...(args.status !== undefined ? { status: args.status } : {}),
@@ -790,27 +819,13 @@ function dispatchTool(dataDir, name, args) {
           linkedMemoryId: args.linkedMemoryId || '',
           source: args.source || 'user',
         });
-    const meta = listNotes(dataDir, { includeShadow: true, excludeArchived: true });
-    const projects = getCachedProjects();
-    const { supersededBy } = getCachedMemoryLinkState();
-    const workspaces = mergeWorkspaces(meta.workspaces, projects);
-    const payload = {
-      note: annotateNoteWithMemory(note, supersededBy),
-      counts: meta.counts,
-      workspaces,
-      revision: viewRevision(dataDir, {}),
-    };
-    return appResult(JSON.stringify(payload), payload);
+    return committedUiResult(dataDir, { note });
   }
 
   if (name === 'scratchpad_ui_delete') {
     const id = typeof args.id === 'string' ? args.id.trim() : '';
-    const deleted = id ? deleteNote(dataDir, id) : false;
-    const meta = listNotes(dataDir, { includeShadow: true, excludeArchived: true });
-    const projects = getCachedProjects();
-    const workspaces = mergeWorkspaces(meta.workspaces, projects);
-    const payload = { deleted, id, counts: meta.counts, workspaces, revision: viewRevision(dataDir, {}) };
-    return appResult(JSON.stringify(payload), payload);
+    const deleted = id ? deleteNote(dataDir, id, args.expectedUpdatedAt) : false;
+    return committedUiResult(dataDir, { deleted, id });
   }
 
   return textResult(`未知工具：${name}`, true);
