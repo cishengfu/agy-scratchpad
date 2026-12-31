@@ -59,7 +59,7 @@ const state = {
   searchTimer: null,
 };
 
-const app = new App({ name: 'agy-scratchpad', version: '0.2.5' }, {});
+const app = new App({ name: 'agy-scratchpad', version: '0.2.6' }, {});
 
 function escapeHtml(raw) {
   return String(raw ?? '')

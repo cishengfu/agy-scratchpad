@@ -57,7 +57,7 @@ const PKG_VERSION = (() => {
       // 安装目录仅包含 plugin.json，源码目录兼具两者；失败时顺次兜底
     }
   }
-  return '0.1.0';
+  return '0.2.6';
 })();
 
 /**
